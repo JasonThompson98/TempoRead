@@ -41,7 +41,6 @@ final class ReaderEngine: ObservableObject {
         guard !words.isEmpty, !isPlaying else { return }
         if currentIndex >= words.count - 1 { currentIndex = 0 }
         isPlaying = true
-        unsavedWords += 1
         activeStart = Date()
         playbackTask?.cancel()
         playbackTask = Task { [weak self] in

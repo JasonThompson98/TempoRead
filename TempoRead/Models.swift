@@ -30,7 +30,7 @@ struct BookRecord: Identifiable, Codable, Hashable {
     var sourceFileName: String
 
     var progress: Double {
-        guard totalWords > 0 else { return 0 }
+        guard totalWords > 0, lastReadAt != nil else { return 0 }
         return min(max(Double(currentWordIndex + 1) / Double(totalWords), 0), 1)
     }
 
@@ -48,6 +48,11 @@ struct BookRecord: Identifiable, Codable, Hashable {
     }
 
     var remainingWords: Int { max(0, totalWords - currentWordIndex) }
+
+    var positionLabel: String {
+        guard lastReadAt != nil else { return "Not started" }
+        return "\((currentWordIndex + 1).formatted()) / \(totalWords.formatted()) words"
+    }
 }
 
 struct ParsedDocument {

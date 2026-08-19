@@ -1,9 +1,12 @@
 import SwiftUI
+import Combine
 
 struct ReaderView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("readerWPM") private var storedWPM = 300
+    @AppStorage("readingMode") private var storedMode = ReadingMode.rsvp.rawValue
     @AppStorage("rsvpFontSize") private var rsvpFontSize = 58.0
     @AppStorage("guidedFontSize") private var guidedFontSize = 24.0
 
@@ -25,6 +28,9 @@ struct ReaderView: View {
             }
         }
         .task { loadEngine() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { holder.engine?.pause() }
+        }
         .onDisappear { holder.engine?.finishSession() }
     }
 
@@ -94,13 +100,15 @@ struct ReaderView: View {
                 ForEach(ReadingMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
             }
             .pickerStyle(.segmented)
+            .onChange(of: holder.modeBinding) { _, mode in storedMode = mode.rawValue }
 
             HStack(spacing: 18) {
                 Button { engine.jump(by: -25) } label: {
-                    Image(systemName: "gobackward.15")
+                    Image(systemName: "gobackward")
                         .font(.title3)
                         .frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("Back 25 words")
 
                 Button { engine.togglePlayback() } label: {
                     Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
@@ -111,10 +119,11 @@ struct ReaderView: View {
                 }
 
                 Button { engine.jump(by: 25) } label: {
-                    Image(systemName: "goforward.15")
+                    Image(systemName: "goforward")
                         .font(.title3)
                         .frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("Forward 25 words")
 
                 Button { showSpeed = true } label: {
                     VStack(spacing: 1) {
@@ -210,6 +219,7 @@ struct ReaderView: View {
             let text = try store.text(for: book)
             let words = TextTools.words(from: text)
             holder.engine = ReaderEngine(book: book, words: words, store: store, wpm: storedWPM)
+            holder.engine?.mode = ReadingMode(rawValue: storedMode) ?? .rsvp
         } catch {
             loadError = error.localizedDescription
         }
@@ -218,7 +228,14 @@ struct ReaderView: View {
 
 @MainActor
 private final class EngineHolder: ObservableObject {
-    @Published var engine: ReaderEngine?
+    @Published var engine: ReaderEngine? {
+        didSet {
+            engineSubscription = engine?.objectWillChange.sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        }
+    }
+    private var engineSubscription: AnyCancellable?
 
     var modeBinding: ReadingMode {
         get { engine?.mode ?? .rsvp }

@@ -6,9 +6,34 @@ struct LibraryView: View {
     @State private var showImporter = false
     @State private var showStats = false
     @State private var selectedBook: BookRecord?
+    @State private var bookPendingDeletion: BookRecord?
+    @State private var searchText = ""
+    @State private var sortOrder: LibrarySort = .recent
 
     private var allowedTypes: [UTType] {
         [UTType.pdf, UTType(filenameExtension: "epub") ?? .data, UTType(filenameExtension: "mobi") ?? .data]
+    }
+
+    private var visibleBooks: [BookRecord] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = query.isEmpty ? store.books : store.books.filter { book in
+            book.title.localizedCaseInsensitiveContains(query)
+                || (book.author?.localizedCaseInsensitiveContains(query) ?? false)
+                || book.sourceFileName.localizedCaseInsensitiveContains(query)
+        }
+
+        return matches.sorted { lhs, rhs in
+            switch sortOrder {
+            case .recent:
+                return (lhs.lastReadAt ?? lhs.importedAt) > (rhs.lastReadAt ?? rhs.importedAt)
+            case .title:
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            case .progress:
+                return lhs.progress == rhs.progress
+                    ? lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+                    : lhs.progress > rhs.progress
+            }
+        }
     }
 
     var body: some View {
@@ -20,13 +45,18 @@ struct LibraryView: View {
                         EmptyLibraryCard { showImporter = true }
                     } else {
                         aggregateStrip
-                        ForEach(store.books) { book in
-                            BookCard(book: book) { selectedBook = book }
-                                .contextMenu {
-                                    Button(role: .destructive) { store.delete(book) } label: {
-                                        Label("Delete", systemImage: "trash")
+                        if visibleBooks.isEmpty {
+                            ContentUnavailableView.search(text: searchText)
+                                .padding(.top, 28)
+                        } else {
+                            ForEach(visibleBooks) { book in
+                                BookCard(book: book) { selectedBook = book }
+                                    .contextMenu {
+                                        Button(role: .destructive) { bookPendingDeletion = book } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
                                     }
-                                }
+                            }
                         }
                     }
                 }
@@ -37,9 +67,19 @@ struct LibraryView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { showStats = true } label: { Image(systemName: "chart.bar.xaxis") }
+                    Menu {
+                        Picker("Sort library", selection: $sortOrder) {
+                            ForEach(LibrarySort.allCases) { option in
+                                Label(option.title, systemImage: option.systemImage).tag(option)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
                     Button { showImporter = true } label: { Image(systemName: "plus") }
                 }
             }
+            .searchable(text: $searchText, prompt: "Search books and authors")
             .fileImporter(isPresented: $showImporter, allowedContentTypes: allowedTypes, allowsMultipleSelection: false) { result in
                 if case .success(let urls) = result, let url = urls.first {
                     Task { await store.importDocument(from: url) }
@@ -57,13 +97,25 @@ struct LibraryView: View {
             } message: {
                 Text(store.importError ?? "Unknown import error")
             }
+            .alert("Delete book?", isPresented: Binding(
+                get: { bookPendingDeletion != nil },
+                set: { if !$0 { bookPendingDeletion = nil } }
+            ), presenting: bookPendingDeletion) { book in
+                Button("Cancel", role: .cancel) { bookPendingDeletion = nil }
+                Button("Delete", role: .destructive) {
+                    store.delete(book)
+                    bookPendingDeletion = nil
+                }
+            } message: { book in
+                Text("“\(book.title)” and its saved reading progress will be removed from this device.")
+            }
             .overlay {
                 if store.isImporting {
                     ZStack {
                         Color.black.opacity(0.12).ignoresSafeArea()
                         VStack(spacing: 12) {
                             ProgressView().controlSize(.large)
-                            Text("Preparing your book…").font(.headline)
+                            Text(store.importStatus ?? "Preparing your book…").font(.headline)
                         }
                         .padding(24)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
@@ -89,6 +141,28 @@ struct LibraryView: View {
         return HStack(spacing: 10) {
             MetricCard(title: "Avg WPM", value: "\(metrics.averageWPM)", systemImage: "gauge.with.dots.needle.67percent")
             MetricCard(title: "Words read", value: metrics.totalWords.formatted(), systemImage: "text.word.spacing")
+        }
+    }
+}
+
+private enum LibrarySort: String, CaseIterable, Identifiable {
+    case recent
+    case title
+    case progress
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .recent: return "Recently read"
+        case .title: return "Title"
+        case .progress: return "Progress"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .recent: return "clock"
+        case .title: return "textformat"
+        case .progress: return "chart.line.uptrend.xyaxis"
         }
     }
 }
@@ -127,7 +201,7 @@ private struct BookCard: View {
                     HStack {
                         Text("\(book.progressPercent)%")
                         Spacer()
-                        Text("\(book.currentWordIndex.formatted()) / \(book.totalWords.formatted()) words")
+                        Text(book.positionLabel)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)

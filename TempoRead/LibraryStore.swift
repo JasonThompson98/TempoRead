@@ -4,6 +4,7 @@ import Foundation
 final class LibraryStore: ObservableObject {
     @Published private(set) var books: [BookRecord] = []
     @Published var isImporting = false
+    @Published var importStatus: String?
     @Published var importError: String?
 
     private let fileManager = FileManager.default
@@ -17,7 +18,7 @@ final class LibraryStore: ObservableObject {
             totalWords: books.reduce(0) { $0 + $1.totalWordsTraversed },
             totalSeconds: books.reduce(0) { $0 + $1.readingSeconds },
             pagesRead: books.reduce(0) { $0 + $1.pagesRead },
-            booksStarted: books.filter { $0.currentWordIndex > 0 }.count
+            booksStarted: books.filter { $0.lastReadAt != nil }.count
         )
     }
 
@@ -28,22 +29,53 @@ final class LibraryStore: ObservableObject {
     }
 
     func importDocument(from externalURL: URL) async {
+        await importDocuments(from: [externalURL])
+    }
+
+    func importDocuments(from externalURLs: [URL]) async {
+        guard !externalURLs.isEmpty, !isImporting else { return }
         isImporting = true
+        importStatus = externalURLs.count == 1 ? "Preparing your book…" : "Preparing 1 of \(externalURLs.count)…"
         importError = nil
-        defer { isImporting = false }
+        defer {
+            isImporting = false
+            importStatus = nil
+        }
+
+        var failures: [String] = []
+        for (index, url) in externalURLs.enumerated() {
+            if externalURLs.count > 1 {
+                importStatus = "Preparing \(index + 1) of \(externalURLs.count)…"
+            }
+
+            do {
+                try await importDocumentFile(from: url)
+            } catch {
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                failures.append("\(url.lastPathComponent): \(message)")
+            }
+        }
+
+        if !failures.isEmpty {
+            importError = failures.joined(separator: "\n")
+        }
+    }
+
+    private func importDocumentFile(from externalURL: URL) async throws {
+        let format = try Self.format(for: externalURL)
+        try ensureDirectories()
+
+        let scoped = externalURL.startAccessingSecurityScopedResource()
+        defer { if scoped { externalURL.stopAccessingSecurityScopedResource() } }
+
+        let id = UUID()
+        let localSource = sourcesDirectory
+            .appendingPathComponent(id.uuidString)
+            .appendingPathExtension(externalURL.pathExtension.lowercased())
+        let textFileName = "\(id.uuidString).txt"
+        let textURL = textsDirectory.appendingPathComponent(textFileName)
 
         do {
-            let format = try Self.format(for: externalURL)
-            try ensureDirectories()
-
-            let scoped = externalURL.startAccessingSecurityScopedResource()
-            defer { if scoped { externalURL.stopAccessingSecurityScopedResource() } }
-
-            let id = UUID()
-            let localSource = sourcesDirectory
-                .appendingPathComponent(id.uuidString)
-                .appendingPathExtension(externalURL.pathExtension.lowercased())
-
             if fileManager.fileExists(atPath: localSource.path) {
                 try fileManager.removeItem(at: localSource)
             }
@@ -61,8 +93,7 @@ final class LibraryStore: ObservableObject {
             let words = TextTools.words(from: normalized)
             guard !words.isEmpty else { throw ReaderError.emptyDocument }
 
-            let textFileName = "\(id.uuidString).txt"
-            try normalized.write(to: textsDirectory.appendingPathComponent(textFileName), atomically: true, encoding: .utf8)
+            try normalized.write(to: textURL, atomically: true, encoding: .utf8)
 
             let book = BookRecord(
                 id: id,
@@ -84,7 +115,9 @@ final class LibraryStore: ObservableObject {
             books.insert(book, at: 0)
             save()
         } catch {
-            importError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            try? fileManager.removeItem(at: localSource)
+            try? fileManager.removeItem(at: textURL)
+            throw error
         }
     }
 
