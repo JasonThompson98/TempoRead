@@ -1,0 +1,10 @@
+.DS_Store
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+TempoRead.xcodeproj/
+Payload/
+*.ipa
+*.sha256
+xcodebuild.log

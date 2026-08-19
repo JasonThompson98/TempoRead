@@ -1,0 +1,41 @@
+name: TempoRead
+options:
+  bundleIdPrefix: com.local
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    from: 0.9.13
+targets:
+  TempoRead:
+    type: application
+    platform: iOS
+    sources:
+      - TempoRead
+    dependencies:
+      - package: ZIPFoundation
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.temporead
+        PRODUCT_NAME: TempoRead
+        SWIFT_VERSION: 5.0
+        IPHONEOS_DEPLOYMENT_TARGET: 17.0
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: 0.1.0
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: TempoRead/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+schemes:
+  TempoRead:
+    build:
+      targets:
+        TempoRead: all
+    run:
+      config: Debug
+    archive:
+      config: Release

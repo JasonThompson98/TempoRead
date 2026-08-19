@@ -1,0 +1,62 @@
+name: Build TempoRead IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned device app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project TempoRead.xcodeproj \
+            -scheme TempoRead \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build | tee xcodebuild.log
+
+      - name: Package IPA
+        run: |
+          rm -rf Payload TempoRead.ipa
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/TempoRead.app Payload/
+          /usr/bin/zip -qry TempoRead.ipa Payload
+          shasum -a 256 TempoRead.ipa > TempoRead.ipa.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TempoRead-IPA
+          path: |
+            TempoRead.ipa
+            TempoRead.ipa.sha256
+            xcodebuild.log
+          retention-days: 30
+
+      - name: Publish GitHub release for tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" TempoRead.ipa TempoRead.ipa.sha256 --generate-notes
