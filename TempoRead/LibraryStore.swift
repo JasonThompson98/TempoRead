@@ -7,55 +7,45 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var activity = ReaderActivity()
     @Published private(set) var coverImages: [UUID: UIImage] = [:]
     @Published private(set) var inlineImageCache: [String: UIImage] = [:]
-    @Published private(set) var isLoading = true
     @Published var isImporting = false
     @Published var importStatus: String?
     @Published var importError: String?
 
-    private let persistence: LibraryPersistence
-    private var persistenceTask: Task<Void, Never>?
-    private var stateSaveRequested = false
-    private var pendingDeletions: [BookRecord] = []
-    private var loadWaiters: [CheckedContinuation<Void, Never>] = []
+    private let fileManager = FileManager.default
 
-    init(persistence: LibraryPersistence = LibraryPersistence()) {
-        self.persistence = persistence
-        Task { await self.load() }
+    init() {
+        load()
     }
 
     var aggregateMetrics: AggregateMetrics {
-        let metrics = activity.sessions.reduce(into: BookMetrics(wordsRead: 0, readingSeconds: 0)) {
-            $0.wordsRead += $1.wordsRead
-            $0.readingSeconds += $1.readingSeconds
-        }
-        return AggregateMetrics(
-            totalWords: metrics.wordsRead,
-            totalSeconds: metrics.readingSeconds,
+        AggregateMetrics(
+            totalWords: books.reduce(0) { $0 + $1.totalWordsTraversed },
+            totalSeconds: books.reduce(0) { $0 + $1.readingSeconds },
             pagesRead: books.reduce(0) { $0 + $1.pagesRead },
             booksStarted: books.filter { $0.lastReadAt != nil }.count
         )
     }
 
-    func metrics(for bookID: UUID) -> BookMetrics {
-        activity.sessions.lazy.filter { $0.bookID == bookID }
-            .reduce(into: BookMetrics(wordsRead: 0, readingSeconds: 0)) {
-                $0.wordsRead += $1.wordsRead
-                $0.readingSeconds += $1.readingSeconds
-            }
-    }
-
     func book(id: UUID) -> BookRecord? { books.first { $0.id == id } }
 
-    func document(for book: BookRecord) async throws -> BookDocument {
-        try await persistence.document(for: book)
+    func text(for book: BookRecord) throws -> String {
+        try String(contentsOf: textsDirectory.appendingPathComponent(book.textFileName), encoding: .utf8)
     }
 
-    func waitUntilLoaded() async {
-        guard isLoading else { return }
-        await withCheckedContinuation { continuation in loadWaiters.append(continuation) }
+    func document(for book: BookRecord) throws -> BookDocument {
+        let url = documentsDirectory.appendingPathComponent("\(book.id.uuidString).json")
+        if let data = try? Data(contentsOf: url),
+           let document = try? JSONDecoder().decode(BookDocument.self, from: data) {
+            return document
+        }
+        let document = BookDocument.build(text: try text(for: book))
+        try? saveDocument(document, bookID: book.id)
+        return document
     }
 
-    func coverImage(for book: BookRecord) -> UIImage? { coverImages[book.id] }
+    func coverImage(for book: BookRecord) -> UIImage? {
+        coverImages[book.id]
+    }
 
     func inlineImage(_ image: DocumentImage, bookID: UUID) -> UIImage? {
         inlineImageCache[inlineImageKey(bookID: bookID, fileName: image.assetFileName)]
@@ -63,6 +53,11 @@ final class LibraryStore: ObservableObject {
 
     func annotations(for bookID: UUID) -> [ReadingAnnotation] {
         activity.annotations.filter { $0.bookID == bookID }.sorted { $0.startWordIndex < $1.startWordIndex }
+    }
+
+    func sessions(for bookID: UUID? = nil) -> [ReadingSession] {
+        guard let bookID else { return activity.sessions }
+        return activity.sessions.filter { $0.bookID == bookID }
     }
 
     func addAnnotation(
@@ -78,12 +73,18 @@ final class LibraryStore: ObservableObject {
             startWordIndex: range.lowerBound, endWordIndex: range.upperBound,
             colorName: colorName, note: note, excerpt: excerpt, createdAt: Date()
         ))
-        queueStateSave()
+        saveActivity()
     }
 
     func deleteAnnotation(_ annotation: ReadingAnnotation) {
         activity.annotations.removeAll { $0.id == annotation.id }
-        queueStateSave()
+        saveActivity()
+    }
+
+    func addSession(_ session: ReadingSession) {
+        guard session.readingSeconds >= 1 || session.wordsRead > 0 else { return }
+        activity.sessions.append(session)
+        saveActivity()
     }
 
     func addComprehensionCheck(bookID: UUID, wordIndex: Int, rating: Int) {
@@ -91,41 +92,40 @@ final class LibraryStore: ObservableObject {
             id: UUID(), bookID: bookID, wordIndex: wordIndex,
             rating: min(max(rating, 1), 5), createdAt: Date()
         ))
-        queueStateSave()
+        saveActivity()
     }
 
     func setStatus(_ status: BookStatus, for bookID: UUID) {
         guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
         books[index].status = status
         books[index].completedAt = status == .finished ? (books[index].completedAt ?? Date()) : nil
-        queueStateSave()
+        save()
     }
 
     func setCollection(_ collection: String?, for bookID: UUID) {
         guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
         let cleaned = collection?.trimmingCharacters(in: .whitespacesAndNewlines)
         books[index].collection = cleaned?.isEmpty == false ? cleaned : nil
-        queueStateSave()
+        save()
     }
 
-    var collections: [String] { Array(Set(books.compactMap(\.collection))).sorted() }
+    var collections: [String] {
+        Array(Set(books.compactMap(\.collection))).sorted()
+    }
 
     func readingSeconds(on date: Date, calendar: Calendar = .current) -> Double {
-        activity.sessions.reduce(0) {
-            calendar.isDate($1.startedAt, inSameDayAs: date) ? $0 + $1.readingSeconds : $0
-        }
+        activity.sessions.filter { calendar.isDate($0.startedAt, inSameDayAs: date) }
+            .reduce(0) { $0 + $1.readingSeconds }
     }
 
     var currentStreak: Int {
         let calendar = Calendar.current
-        let activeDays = Set(activity.sessions.compactMap { session -> Date? in
-            guard session.readingSeconds >= 1 else { return nil }
-            return calendar.startOfDay(for: session.startedAt)
-        })
         var day = calendar.startOfDay(for: Date())
-        if !activeDays.contains(day), let previous = calendar.date(byAdding: .day, value: -1, to: day) { day = previous }
+        if readingSeconds(on: day) < 1, let previous = calendar.date(byAdding: .day, value: -1, to: day) {
+            day = previous
+        }
         var count = 0
-        while activeDays.contains(day) {
+        while readingSeconds(on: day) >= 1 {
             count += 1
             guard let previous = calendar.date(byAdding: .day, value: -1, to: day) else { break }
             day = previous
@@ -133,19 +133,26 @@ final class LibraryStore: ObservableObject {
         return count
     }
 
-    func importDocument(from externalURL: URL) async { await importDocuments(from: [externalURL]) }
+    func importDocument(from externalURL: URL) async {
+        await importDocuments(from: [externalURL])
+    }
 
     func importDocuments(from externalURLs: [URL]) async {
-        await waitUntilLoaded()
         guard !externalURLs.isEmpty, !isImporting else { return }
         isImporting = true
         importStatus = externalURLs.count == 1 ? "Preparing your book…" : "Preparing 1 of \(externalURLs.count)…"
         importError = nil
-        defer { isImporting = false; importStatus = nil }
+        defer {
+            isImporting = false
+            importStatus = nil
+        }
 
         var failures: [String] = []
         for (index, url) in externalURLs.enumerated() {
-            if externalURLs.count > 1 { importStatus = "Preparing \(index + 1) of \(externalURLs.count)…" }
+            if externalURLs.count > 1 {
+                importStatus = "Preparing \(index + 1) of \(externalURLs.count)…"
+            }
+
             do {
                 try await importDocumentFile(from: url)
             } catch {
@@ -153,63 +160,80 @@ final class LibraryStore: ObservableObject {
                 failures.append("\(url.lastPathComponent): \(message)")
             }
         }
-        if !failures.isEmpty { importError = failures.joined(separator: "\n") }
+
+        if !failures.isEmpty {
+            importError = failures.joined(separator: "\n")
+        }
     }
 
     private func importDocumentFile(from externalURL: URL) async throws {
         let format = try Self.format(for: externalURL)
+        try ensureDirectories()
+
         let scoped = externalURL.startAccessingSecurityScopedResource()
         defer { if scoped { externalURL.stopAccessingSecurityScopedResource() } }
 
         let id = UUID()
+        let localSource = sourcesDirectory
+            .appendingPathComponent(id.uuidString)
+            .appendingPathExtension(externalURL.pathExtension.lowercased())
         let textFileName = "\(id.uuidString).txt"
+        let textURL = textsDirectory.appendingPathComponent(textFileName)
+        let documentURL = documentsDirectory.appendingPathComponent("\(id.uuidString).json")
+        let coverURL = coversDirectory.appendingPathComponent("\(id.uuidString).cover")
+        let inlineAssetDirectory = inlineAssetsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+
         do {
-            let localSource = try await persistence.copySource(
-                from: externalURL,
-                bookID: id,
-                pathExtension: externalURL.pathExtension
-            )
-            let imported = try await Task.detached(priority: .userInitiated) {
-                let parsed = try DocumentParser.parse(url: localSource, format: format)
-                return (parsed, TextTools.normalize(parsed.text))
+            if fileManager.fileExists(atPath: localSource.path) {
+                try fileManager.removeItem(at: localSource)
+            }
+            do {
+                try fileManager.copyItem(at: externalURL, to: localSource)
+            } catch {
+                throw ReaderError.fileAccess
+            }
+
+            let parsed = try await Task.detached(priority: .userInitiated) {
+                try DocumentParser.parse(url: localSource, format: format)
             }.value
-            let parsed = imported.0
-            let normalized = imported.1
-            var assets: [String: Data] = [:]
+
+            let normalized = TextTools.normalize(parsed.text)
+            try fileManager.createDirectory(at: inlineAssetDirectory, withIntermediateDirectories: true)
             var documentImages: [DocumentImage] = []
             for parsedImage in parsed.images {
                 let imageID = UUID()
                 let fileName = "\(imageID.uuidString).asset"
-                assets[fileName] = parsedImage.data
-                documentImages.append(DocumentImage(
+                try parsedImage.data.write(to: inlineAssetDirectory.appendingPathComponent(fileName), options: .atomic)
+                let documentImage = DocumentImage(
                     id: imageID,
                     assetFileName: fileName,
                     altText: parsedImage.altText,
                     anchorWordIndex: parsedImage.anchorWordIndex
-                ))
-            }
-            let document = BookDocument.build(tokens: parsed.tokens, parsedChapters: parsed.chapters, images: documentImages)
-            guard !document.tokens.isEmpty else { throw ReaderError.emptyDocument }
-
-            try await persistence.commitImport(
-                bookID: id,
-                normalizedText: normalized,
-                textFileName: textFileName,
-                document: document,
-                coverData: parsed.coverData,
-                inlineAssets: assets
-            )
-            if let coverData = parsed.coverData, let image = UIImage(data: coverData) { coverImages[id] = image }
-            for image in documentImages {
-                if let data = assets[image.assetFileName], let rendered = UIImage(data: data) {
-                    inlineImageCache[inlineImageKey(bookID: id, fileName: image.assetFileName)] = rendered
+                )
+                documentImages.append(documentImage)
+                if let image = UIImage(data: parsedImage.data) {
+                    inlineImageCache[inlineImageKey(bookID: id, fileName: fileName)] = image
                 }
             }
+            let document = BookDocument.build(
+                text: normalized,
+                parsedChapters: parsed.chapters,
+                images: documentImages
+            )
+            guard !document.tokens.isEmpty else { throw ReaderError.emptyDocument }
 
-            books.insert(BookRecord(
+            try normalized.write(to: textURL, atomically: true, encoding: .utf8)
+            try saveDocument(document, bookID: id)
+            if let coverData = parsed.coverData {
+                try coverData.write(to: coverURL, options: .atomic)
+                if let image = UIImage(data: coverData) { coverImages[id] = image }
+            }
+
+            let book = BookRecord(
                 id: id,
                 title: parsed.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? externalURL.deletingPathExtension().lastPathComponent : parsed.title,
+                    ? externalURL.deletingPathExtension().lastPathComponent
+                    : parsed.title,
                 author: parsed.author,
                 format: format,
                 importedAt: Date(),
@@ -217,120 +241,145 @@ final class LibraryStore: ObservableObject {
                 totalWords: document.tokens.count,
                 sourcePageCount: parsed.pageCount,
                 currentWordIndex: 0,
+                totalWordsTraversed: 0,
+                readingSeconds: 0,
                 textFileName: textFileName,
                 sourceFileName: externalURL.lastPathComponent
-            ), at: 0)
-            try await saveStateNow()
+            )
+            books.insert(book, at: 0)
+            save()
         } catch {
-            await persistence.rollbackImport(bookID: id, textFileName: textFileName)
-            books.removeAll { $0.id == id }
-            coverImages.removeValue(forKey: id)
+            try? fileManager.removeItem(at: localSource)
+            try? fileManager.removeItem(at: textURL)
+            try? fileManager.removeItem(at: documentURL)
+            try? fileManager.removeItem(at: coverURL)
+            try? fileManager.removeItem(at: inlineAssetDirectory)
             inlineImageCache = inlineImageCache.filter { !$0.key.hasPrefix("\(id.uuidString)/") }
-            try? await persistence.saveState(books: books, activity: activity)
             throw error
         }
     }
 
-    func recordProgress(
-        bookID: UUID,
-        currentWordIndex: Int,
-        sessionID: UUID,
-        sessionStartedAt: Date,
-        mode: ReadingMode,
-        wordsTraversedDelta: Int,
-        readingSecondsDelta: Double
-    ) {
-        guard let bookIndex = books.firstIndex(where: { $0.id == bookID }) else { return }
-        let now = Date()
-        books[bookIndex].currentWordIndex = min(max(0, currentWordIndex), max(books[bookIndex].totalWords - 1, 0))
-        books[bookIndex].lastReadAt = now
-        if books[bookIndex].currentWordIndex >= books[bookIndex].totalWords - 1 {
-            books[bookIndex].status = .finished
-            books[bookIndex].completedAt = books[bookIndex].completedAt ?? now
-        } else if books[bookIndex].status != .finished {
-            books[bookIndex].status = .reading
+    func updateProgress(bookID: UUID, currentWordIndex: Int, wordsTraversedDelta: Int, readingSecondsDelta: Double) {
+        guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
+        books[index].currentWordIndex = min(max(0, currentWordIndex), max(books[index].totalWords - 1, 0))
+        books[index].totalWordsTraversed += max(0, wordsTraversedDelta)
+        books[index].readingSeconds += max(0, readingSecondsDelta)
+        books[index].lastReadAt = Date()
+        books[index].status = .reading
+        if books[index].currentWordIndex >= books[index].totalWords - 1 {
+            books[index].status = .finished
+            books[index].completedAt = books[index].completedAt ?? Date()
         }
-
-        let words = max(0, wordsTraversedDelta)
-        let seconds = max(0, readingSecondsDelta)
-        if words > 0 || seconds > 0 {
-            if let sessionIndex = activity.sessions.firstIndex(where: { $0.id == sessionID }) {
-                activity.sessions[sessionIndex].wordsRead += words
-                activity.sessions[sessionIndex].readingSeconds += seconds
-                activity.sessions[sessionIndex].endedAt = now
-                activity.sessions[sessionIndex].mode = mode
-            } else {
-                activity.sessions.append(ReadingSession(
-                    id: sessionID,
-                    bookID: bookID,
-                    startedAt: sessionStartedAt,
-                    endedAt: now,
-                    wordsRead: words,
-                    readingSeconds: seconds,
-                    mode: mode
-                ))
-            }
-        }
-        queueStateSave()
+        save()
     }
 
     func setPosition(bookID: UUID, currentWordIndex: Int) {
         guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
         books[index].currentWordIndex = min(max(0, currentWordIndex), max(books[index].totalWords - 1, 0))
         books[index].lastReadAt = Date()
-        if books[index].status == .wantToRead { books[index].status = .reading }
-        queueStateSave()
+        if books[index].status != .finished { books[index].status = .reading }
+        save()
     }
 
     func delete(_ book: BookRecord) {
         books.removeAll { $0.id == book.id }
+        try? fileManager.removeItem(at: textsDirectory.appendingPathComponent(book.textFileName))
+        try? fileManager.removeItem(at: documentsDirectory.appendingPathComponent("\(book.id.uuidString).json"))
+        try? fileManager.removeItem(at: coversDirectory.appendingPathComponent("\(book.id.uuidString).cover"))
+        try? fileManager.removeItem(at: inlineAssetsDirectory.appendingPathComponent(book.id.uuidString, isDirectory: true))
         coverImages.removeValue(forKey: book.id)
         inlineImageCache = inlineImageCache.filter { !$0.key.hasPrefix("\(book.id.uuidString)/") }
         activity.annotations.removeAll { $0.bookID == book.id }
         activity.sessions.removeAll { $0.bookID == book.id }
         activity.comprehensionChecks.removeAll { $0.bookID == book.id }
-
-        pendingDeletions.append(book)
-        queueStateSave()
-    }
-
-    private func load() async {
-        let snapshot = await persistence.load()
-        books = snapshot.books
-        activity = snapshot.activity
-        coverImages = snapshot.covers.compactMapValues { UIImage(data: $0) }
-        inlineImageCache = snapshot.inlineImages.compactMapValues { UIImage(data: $0) }
-        isLoading = false
-        loadWaiters.forEach { $0.resume() }
-        loadWaiters.removeAll()
-    }
-
-    private func queueStateSave() {
-        stateSaveRequested = true
-        guard persistenceTask == nil else { return }
-        persistenceTask = Task { await self.drainPersistenceQueue() }
-    }
-
-    private func drainPersistenceQueue() async {
-        while stateSaveRequested || !pendingDeletions.isEmpty {
-            stateSaveRequested = false
-            let deletions = pendingDeletions
-            pendingDeletions.removeAll()
-            let books = books
-            let activity = activity
-            for book in deletions { await persistence.delete(book) }
-            do {
-                try await persistence.saveState(books: books, activity: activity)
-            } catch {
-                print("TempoRead persistence save failed: \(error)")
+        let sourceBase = sourcesDirectory.appendingPathComponent(book.id.uuidString)
+        if let files = try? fileManager.contentsOfDirectory(at: sourcesDirectory, includingPropertiesForKeys: nil) {
+            for url in files where url.deletingPathExtension().lastPathComponent == sourceBase.lastPathComponent {
+                try? fileManager.removeItem(at: url)
             }
         }
-        persistenceTask = nil
+        saveActivity()
+        save()
     }
 
-    private func saveStateNow() async throws {
-        await persistenceTask?.value
-        try await persistence.saveState(books: books, activity: activity)
+    private var rootDirectory: URL {
+        fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("TempoRead", isDirectory: true)
+    }
+    private var textsDirectory: URL { rootDirectory.appendingPathComponent("Texts", isDirectory: true) }
+    private var sourcesDirectory: URL { rootDirectory.appendingPathComponent("Sources", isDirectory: true) }
+    private var documentsDirectory: URL { rootDirectory.appendingPathComponent("Documents", isDirectory: true) }
+    private var coversDirectory: URL { rootDirectory.appendingPathComponent("Covers", isDirectory: true) }
+    private var inlineAssetsDirectory: URL { rootDirectory.appendingPathComponent("InlineAssets", isDirectory: true) }
+    private var metadataURL: URL { rootDirectory.appendingPathComponent("library.json") }
+    private var activityURL: URL { rootDirectory.appendingPathComponent("activity.json") }
+
+    private func ensureDirectories() throws {
+        try fileManager.createDirectory(at: textsDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: sourcesDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: inlineAssetsDirectory, withIntermediateDirectories: true)
+    }
+
+    private func load() {
+        do {
+            try ensureDirectories()
+            let data = try Data(contentsOf: metadataURL)
+            books = try JSONDecoder().decode([BookRecord].self, from: data)
+        } catch {
+            books = []
+        }
+        if let data = try? Data(contentsOf: activityURL),
+           let savedActivity = try? JSONDecoder().decode(ReaderActivity.self, from: data) {
+            activity = savedActivity
+        }
+        for book in books {
+            let url = coversDirectory.appendingPathComponent("\(book.id.uuidString).cover")
+            if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
+                coverImages[book.id] = image
+            }
+            let documentURL = documentsDirectory.appendingPathComponent("\(book.id.uuidString).json")
+            if let documentData = try? Data(contentsOf: documentURL),
+               let document = try? JSONDecoder().decode(BookDocument.self, from: documentData) {
+                for documentImage in document.inlineImages {
+                    let assetURL = inlineAssetsDirectory
+                        .appendingPathComponent(book.id.uuidString, isDirectory: true)
+                        .appendingPathComponent(documentImage.assetFileName)
+                    if let data = try? Data(contentsOf: assetURL), let image = UIImage(data: data) {
+                        inlineImageCache[inlineImageKey(bookID: book.id, fileName: documentImage.assetFileName)] = image
+                    }
+                }
+            }
+        }
+    }
+
+    private func save() {
+        do {
+            try ensureDirectories()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(books)
+            try data.write(to: metadataURL, options: .atomic)
+        } catch {
+            print("TempoRead metadata save failed: \(error)")
+        }
+    }
+
+    private func saveDocument(_ document: BookDocument, bookID: UUID) throws {
+        try ensureDirectories()
+        let data = try JSONEncoder().encode(document)
+        try data.write(to: documentsDirectory.appendingPathComponent("\(bookID.uuidString).json"), options: .atomic)
+    }
+
+    private func saveActivity() {
+        do {
+            try ensureDirectories()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(activity).write(to: activityURL, options: .atomic)
+        } catch {
+            print("TempoRead activity save failed: \(error)")
+        }
     }
 
     private func inlineImageKey(bookID: UUID, fileName: String) -> String {
