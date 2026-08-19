@@ -22,6 +22,8 @@ final class ReaderEngine: ObservableObject {
     let chapters: [DocumentChapter]
     let images: [DocumentImage]
     let paragraphRanges: [Range<Int>]
+    private let chapterRanges: [Range<Int>]
+    private let imageAnchors: Set<Int>
 
     private weak var store: LibraryStore?
     private var playbackTask: Task<Void, Never>?
@@ -49,8 +51,13 @@ final class ReaderEngine: ObservableObject {
         self.bookID = book.id
         self.tokens = document.tokens
         self.chapters = document.chapters
-        self.images = document.inlineImages
+        self.images = document.inlineImages.enumerated().sorted {
+            if $0.element.anchorWordIndex == $1.element.anchorWordIndex { return $0.offset < $1.offset }
+            return $0.element.anchorWordIndex < $1.element.anchorWordIndex
+        }.map(\.element)
         self.paragraphRanges = Self.makeParagraphRanges(tokens: document.tokens)
+        self.chapterRanges = Self.makeChapterRanges(chapters: document.chapters, tokenCount: document.tokens.count)
+        self.imageAnchors = Set(document.inlineImages.map(\.anchorWordIndex))
         self.store = store
         let startingIndex = min(max(0, book.currentWordIndex), max(document.tokens.count - 1, 0))
         self.currentIndex = startingIndex
@@ -71,13 +78,27 @@ final class ReaderEngine: ObservableObject {
         return tokens[currentIndex..<end].map(\.text).joined(separator: " ")
     }
     var progress: Double { tokens.isEmpty ? 0 : min(1, Double(currentIndex + 1) / Double(tokens.count)) }
+    var currentChapterRange: Range<Int> {
+        guard !tokens.isEmpty else { return 0..<0 }
+        guard let chapterIndex = currentChapterIndex else {
+            let end = chapters.first.map { min(max($0.startWordIndex, 1), tokens.count) } ?? tokens.count
+            return 0..<end
+        }
+        return chapterRanges[chapterIndex]
+    }
+    var chapterProgress: Double {
+        let range = currentChapterRange
+        guard !range.isEmpty else { return 0 }
+        return min(1, Double(currentIndex - range.lowerBound + 1) / Double(range.count))
+    }
+    var chapterProgressPercent: Int { Int((chapterProgress * 100).rounded()) }
     var remainingWords: Int { max(0, tokens.count - currentIndex - 1) }
     var estimatedMinutesRemaining: Int {
         guard wpm > 0 else { return 0 }
         return Int(ceil(Double(remainingWords) / Double(wpm)))
     }
     var currentChapter: DocumentChapter? {
-        chapters.last { $0.startWordIndex <= currentIndex }
+        currentChapterIndex.map { chapters[$0] }
     }
     var canNavigateBack: Bool { !backHistory.isEmpty }
     var canNavigateForward: Bool { !forwardHistory.isEmpty }
@@ -99,7 +120,7 @@ final class ReaderEngine: ObservableObject {
                 let displayedTokens = Array(self.tokens[self.currentIndex..<end])
                 var delay = self.delayNanoseconds(for: displayedTokens)
                 if self.adaptivePacing,
-                   self.images.contains(where: { $0.anchorWordIndex == self.currentIndex }) {
+                   self.imageAnchors.contains(self.currentIndex) {
                     delay += 800_000_000
                 }
                 try? await Task.sleep(nanoseconds: delay)
@@ -178,6 +199,17 @@ final class ReaderEngine: ObservableObject {
         if wasPlaying { play() }
     }
 
+    func seekWithinCurrentChapter(to fraction: Double) {
+        let range = currentChapterRange
+        guard !range.isEmpty else { return }
+        let wasPlaying = isPlaying
+        if wasPlaying { pause() }
+        let offset = Int((Double(max(range.count - 1, 0)) * min(max(fraction, 0), 1)).rounded())
+        currentIndex = range.lowerBound + offset
+        store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
+        if wasPlaying { play() }
+    }
+
     func changeWPM(_ newValue: Int) {
         wpm = min(max(10, (newValue / 10) * 10), 2000)
     }
@@ -230,23 +262,32 @@ final class ReaderEngine: ObservableObject {
         let target = lowerBound..<upperBound
         var blocks: [ReaderContentBlock] = []
 
-        for paragraph in paragraphRanges {
+        var paragraphIndex = firstParagraphIndex(overlapping: target.lowerBound)
+        var imageIndex = firstImageIndex(atOrAfter: target.lowerBound)
+        while paragraphIndex < paragraphRanges.count {
+            let paragraph = paragraphRanges[paragraphIndex]
+            guard paragraph.lowerBound < target.upperBound else { break }
             let lower = max(paragraph.lowerBound, target.lowerBound)
             let upper = min(paragraph.upperBound, target.upperBound)
-            guard lower < upper else { continue }
-            var cursor = lower
-
-            for image in images where image.anchorWordIndex >= lower && image.anchorWordIndex < upper {
-                let anchor = max(cursor, image.anchorWordIndex)
-                if cursor < anchor {
-                    blocks.append(.text(id: "text-\(cursor)-\(anchor)", range: cursor..<anchor))
+            if lower < upper {
+                var cursor = lower
+                while imageIndex < images.count, images[imageIndex].anchorWordIndex < upper {
+                    let image = images[imageIndex]
+                    if image.anchorWordIndex >= lower {
+                        let anchor = max(cursor, image.anchorWordIndex)
+                        if cursor < anchor {
+                            blocks.append(.text(id: "text-\(cursor)-\(anchor)", range: cursor..<anchor))
+                        }
+                        blocks.append(.image(image))
+                        cursor = anchor
+                    }
+                    imageIndex += 1
                 }
-                blocks.append(.image(image))
-                cursor = anchor
+                if cursor < upper {
+                    blocks.append(.text(id: "text-\(cursor)-\(upper)", range: cursor..<upper))
+                }
             }
-            if cursor < upper {
-                blocks.append(.text(id: "text-\(cursor)-\(upper)", range: cursor..<upper))
-            }
+            paragraphIndex += 1
         }
 
         if upperBound == tokens.count {
@@ -255,6 +296,26 @@ final class ReaderEngine: ObservableObject {
             }
         }
         return blocks
+    }
+
+    private func firstParagraphIndex(overlapping wordIndex: Int) -> Int {
+        var lower = 0
+        var upper = paragraphRanges.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if paragraphRanges[middle].upperBound <= wordIndex { lower = middle + 1 } else { upper = middle }
+        }
+        return lower
+    }
+
+    private func firstImageIndex(atOrAfter wordIndex: Int) -> Int {
+        var lower = 0
+        var upper = images.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if images[middle].anchorWordIndex < wordIndex { lower = middle + 1 } else { upper = middle }
+        }
+        return lower
     }
 
     private func flushProgress(keepActive: Bool) {
@@ -304,6 +365,27 @@ final class ReaderEngine: ObservableObject {
         return starts.indices.map { index in
             let end = index + 1 < starts.count ? starts[index + 1] : tokens.count
             return starts[index]..<end
+        }
+    }
+
+    private var currentChapterIndex: Int? {
+        guard !chapters.isEmpty else { return nil }
+        var lower = 0
+        var upper = chapters.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if chapters[middle].startWordIndex <= currentIndex { lower = middle + 1 } else { upper = middle }
+        }
+        return lower > 0 ? lower - 1 : nil
+    }
+
+    private static func makeChapterRanges(chapters: [DocumentChapter], tokenCount: Int) -> [Range<Int>] {
+        guard tokenCount > 0 else { return chapters.map { _ in 0..<0 } }
+        return chapters.indices.map { index in
+            let lower = min(max(0, chapters[index].startWordIndex), tokenCount - 1)
+            let nextStart = index + 1 < chapters.count ? chapters[index + 1].startWordIndex : tokenCount
+            let upper = min(max(lower + 1, nextStart), tokenCount)
+            return lower..<upper
         }
     }
 }

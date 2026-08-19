@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import UIKit
 
 struct ReaderView: View {
     @EnvironmentObject private var store: LibraryStore
@@ -29,7 +30,6 @@ struct ReaderView: View {
     @State private var showAppearance = false
     @State private var annotationIndex: Int?
     @State private var loadError: String?
-    @GestureState private var dismissTranslation: CGFloat = 0
 
     private var theme: ReaderTheme { ReaderTheme(rawValue: themeName) ?? .system }
     private var readerFont: ReaderFont { ReaderFont(rawValue: fontName) ?? .rounded }
@@ -51,9 +51,6 @@ struct ReaderView: View {
         }
         .onDisappear { holder.engine?.finishSession() }
         .preferredColorScheme(theme.preferredColorScheme)
-        .offset(y: max(0, dismissTranslation))
-        .simultaneousGesture(dismissGesture)
-        .animation(.interactiveSpring(response: 0.3, dampingFraction: 0.86), value: dismissTranslation)
         .overlay {
             Color.black.opacity(max(0, 1 - readerBrightness) * 0.65)
                 .ignoresSafeArea()
@@ -157,26 +154,6 @@ struct ReaderView: View {
         .padding(.vertical, 10)
     }
 
-    private var dismissGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .updating($dismissTranslation) { value, state, _ in
-                let vertical = value.translation.height
-                let canDrag = holder.engine?.mode != .book || value.startLocation.y < 120
-                if canDrag, vertical > 0, abs(vertical) > abs(value.translation.width) {
-                    state = vertical
-                }
-            }
-            .onEnded { value in
-                let canDrag = holder.engine?.mode != .book || value.startLocation.y < 120
-                let isDownward = value.translation.height > abs(value.translation.width)
-                if canDrag, isDownward,
-                   (value.translation.height > 120 || value.predictedEndTranslation.height > 220),
-                   let engine = holder.engine {
-                    closeReader(engine)
-                }
-            }
-    }
-
     private func closeReader(_ engine: ReaderEngine) {
         engine.finishSession()
         storedWPM = engine.wpm
@@ -186,14 +163,14 @@ struct ReaderView: View {
     private func bottomControls(engine: ReaderEngine, book: BookRecord) -> some View {
         VStack(spacing: 13) {
             HStack(spacing: 12) {
-                Text("\(book.progressPercent)%")
+                Text("\(engine.chapterProgressPercent)%")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Slider(value: Binding(
-                    get: { engine.progress },
-                    set: { engine.seek(to: $0) }
+                    get: { engine.chapterProgress },
+                    set: { engine.seekWithinCurrentChapter(to: $0) }
                 ), in: 0...1)
-                Text("100%")
+                Text("Chapter")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -301,9 +278,9 @@ struct ReaderView: View {
 
     private func changeTextSize(for mode: ReadingMode, by delta: Double) {
         if mode == .rsvp || mode == .phrase {
-            rsvpFontSize = min(max(rsvpFontSize + delta, 36), 84)
+            rsvpFontSize = min(max(rsvpFontSize + delta, 24), 84)
         } else {
-            guidedFontSize = min(max(guidedFontSize + delta, 18), 38)
+            guidedFontSize = min(max(guidedFontSize + delta, 10), 38)
         }
     }
 
@@ -408,9 +385,12 @@ struct ReaderView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Text size").font(.headline)
                     Slider(value: Binding(
-                        get: { engine.mode == .rsvp ? rsvpFontSize : guidedFontSize },
-                        set: { if engine.mode == .rsvp { rsvpFontSize = $0 } else { guidedFontSize = $0 } }
-                    ), in: engine.mode == .rsvp ? 36...84 : 18...38, step: 1)
+                        get: { engine.mode == .rsvp || engine.mode == .phrase ? rsvpFontSize : guidedFontSize },
+                        set: {
+                            if engine.mode == .rsvp || engine.mode == .phrase { rsvpFontSize = $0 }
+                            else { guidedFontSize = $0 }
+                        }
+                    ), in: engine.mode == .rsvp || engine.mode == .phrase ? 24...84 : 10...38, step: 1)
                 }
 
                 Spacer()
@@ -421,6 +401,7 @@ struct ReaderView: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showSpeed = false } } }
         }
         .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
     }
 
     private func bookInfo(book: BookRecord, engine: ReaderEngine) -> some View {
@@ -652,6 +633,7 @@ private struct BookReaderPane: View {
 }
 
 private struct GuidedReaderPane: View {
+    @StateObject private var paginationCache = GuidedPaginationCache()
     @ObservedObject var engine: ReaderEngine
     let fontSize: Double
     let font: ReaderFont
@@ -661,7 +643,15 @@ private struct GuidedReaderPane: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let pages = pageRanges(for: geometry.size)
+            let pages = paginationCache.pages(
+                for: engine,
+                size: geometry.size,
+                fontSize: fontSize,
+                font: font,
+                boldText: boldText,
+                margin: margin,
+                lineSpacing: lineSpacing
+            )
             let page = pageIndex(containing: engine.currentIndex, in: pages)
 
             VStack(spacing: 0) {
@@ -678,14 +668,13 @@ private struct GuidedReaderPane: View {
                 .padding(.horizontal, margin)
                 .padding(.top, 24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .id(page)
-                .transition(.opacity)
+                .id("\(engine.currentChapterRange.lowerBound)-\(page)")
 
                 HStack {
                     Text(engine.currentChapter?.title ?? "Guided reading")
                         .lineLimit(1)
                     Spacer()
-                    Text("Page \(page + 1) of \(max(pages.count, 1))")
+                    Text("Chapter page \(page + 1) of \(max(pages.count, 1))")
                         .monospacedDigit()
                 }
                 .font(.caption)
@@ -695,66 +684,7 @@ private struct GuidedReaderPane: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { engine.togglePlayback() }
-            .animation(.easeOut(duration: 0.16), value: page)
         }
-    }
-
-    private func pageRanges(for size: CGSize) -> [Range<Int>] {
-        guard !engine.tokens.isEmpty else { return [] }
-        let marginValue = CGFloat(margin)
-        let fontSizeValue = CGFloat(fontSize)
-        let lineSpacingValue = CGFloat(lineSpacing)
-        let availableWidth = max(120, size.width - marginValue * 2)
-        let lineHeight = max(fontSizeValue + lineSpacingValue + 4, 20)
-        let maxLines = max(2, Int((size.height - 54) / lineHeight))
-        let imageLineCost = max(3, Int(min(190, size.height * 0.32) / lineHeight) + 1)
-        let spaceWidth = fontSizeValue * 0.24
-
-        var pages: [Range<Int>] = []
-        var pageStart = 0
-        var line = 1
-        var lineWidth: CGFloat = 0
-
-        for index in engine.tokens.indices {
-            let anchoredImages = engine.images.filter { $0.anchorWordIndex == index }.count
-            if anchoredImages > 0 {
-                if lineWidth > 0 {
-                    line += 1
-                    lineWidth = 0
-                }
-                let requiredLines = anchoredImages * imageLineCost
-                if line + requiredLines - 1 > maxLines, index > pageStart {
-                    pages.append(pageStart..<index)
-                    pageStart = index
-                    line = 1
-                }
-                line += requiredLines
-            }
-
-            let token = engine.tokens[index]
-            let estimatedWordWidth = min(
-                availableWidth,
-                max(fontSizeValue * 0.55, CGFloat(token.text.count) * fontSizeValue * 0.53 + 6)
-            )
-
-            if index > pageStart, token.startsParagraph {
-                line += 1
-                lineWidth = 0
-            }
-            if lineWidth > 0, lineWidth + spaceWidth + estimatedWordWidth > availableWidth {
-                line += 1
-                lineWidth = 0
-            }
-            if line > maxLines, index > pageStart {
-                pages.append(pageStart..<index)
-                pageStart = index
-                line = 1
-                lineWidth = 0
-            }
-            lineWidth += (lineWidth > 0 ? spaceWidth : 0) + estimatedWordWidth
-        }
-        pages.append(pageStart..<engine.tokens.count)
-        return pages
     }
 
     private func pageIndex(containing wordIndex: Int, in pages: [Range<Int>]) -> Int {
@@ -791,6 +721,143 @@ private struct GuidedReaderPane: View {
                 index == engine.currentIndex ? Color.accentColor.opacity(0.22) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 4)
             )
+    }
+}
+
+@MainActor
+private final class GuidedPaginationCache: ObservableObject {
+    private struct Key: Hashable {
+        let chapterLowerBound: Int
+        let chapterUpperBound: Int
+        let width: Int
+        let height: Int
+        let fontSize: Int
+        let fontName: String
+        let boldText: Bool
+        let margin: Int
+        let lineSpacing: Int
+    }
+
+    private var cachedPages: [Key: [Range<Int>]] = [:]
+
+    func pages(
+        for engine: ReaderEngine,
+        size: CGSize,
+        fontSize: Double,
+        font: ReaderFont,
+        boldText: Bool,
+        margin: Double,
+        lineSpacing: Double
+    ) -> [Range<Int>] {
+        let chapter = engine.currentChapterRange
+        guard !chapter.isEmpty else { return [] }
+        let key = Key(
+            chapterLowerBound: chapter.lowerBound,
+            chapterUpperBound: chapter.upperBound,
+            width: Int(size.width.rounded()),
+            height: Int(size.height.rounded()),
+            fontSize: Int((fontSize * 10).rounded()),
+            fontName: font.rawValue,
+            boldText: boldText,
+            margin: Int((margin * 10).rounded()),
+            lineSpacing: Int((lineSpacing * 10).rounded())
+        )
+        if let pages = cachedPages[key] { return pages }
+
+        if cachedPages.count >= 24 { cachedPages.removeAll(keepingCapacity: true) }
+        let pages = makePages(
+            for: engine,
+            chapter: chapter,
+            size: size,
+            fontSize: CGFloat(fontSize),
+            font: font,
+            boldText: boldText,
+            margin: CGFloat(margin),
+            lineSpacing: CGFloat(lineSpacing)
+        )
+        cachedPages[key] = pages
+        return pages
+    }
+
+    private func makePages(
+        for engine: ReaderEngine,
+        chapter: Range<Int>,
+        size: CGSize,
+        fontSize: CGFloat,
+        font: ReaderFont,
+        boldText: Bool,
+        margin: CGFloat,
+        lineSpacing: CGFloat
+    ) -> [Range<Int>] {
+        let regularFont = font.uiFont(size: fontSize, weight: boldText ? .semibold : .regular)
+        let emphasizedFont = font.uiFont(size: fontSize, weight: .semibold)
+        let availableWidth = max(120, size.width - margin * 2)
+        let lineHeight = max(regularFont.lineHeight + lineSpacing + 2, 14)
+        let maxLines = max(2, Int(max(60, size.height - 70) / lineHeight))
+        let spaceWidth = fontSize * 0.24
+        let imageHeight = min(190, size.height * 0.32)
+        let baseImageLines = max(3, Int(ceil(imageHeight / lineHeight)) + 1)
+        var imageLineCosts: [Int: Int] = [:]
+
+        for image in engine.images {
+            let anchor: Int
+            if chapter.contains(image.anchorWordIndex) {
+                anchor = image.anchorWordIndex
+            } else if chapter.upperBound == engine.tokens.count,
+                      image.anchorWordIndex >= chapter.upperBound {
+                anchor = max(chapter.lowerBound, chapter.upperBound - 1)
+            } else {
+                continue
+            }
+            let captionLines = image.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? 2 : 0
+            imageLineCosts[anchor, default: 0] += baseImageLines + captionLines
+        }
+
+        var pages: [Range<Int>] = []
+        var pageStart = chapter.lowerBound
+        var line = 1
+        var lineWidth: CGFloat = 0
+
+        for index in chapter {
+            if let requiredLines = imageLineCosts[index] {
+                if lineWidth > 0 {
+                    line += 1
+                    lineWidth = 0
+                }
+                if line + requiredLines - 1 > maxLines, index > pageStart {
+                    pages.append(pageStart..<index)
+                    pageStart = index
+                    line = 1
+                }
+                line += requiredLines
+            }
+
+            let token = engine.tokens[index]
+            let tokenFont = token.isEmphasized ? emphasizedFont : regularFont
+            let wordWidth = min(
+                availableWidth,
+                max(fontSize * 0.55, (token.text as NSString).size(withAttributes: [.font: tokenFont]).width + 6)
+            )
+
+            if index > pageStart, token.startsParagraph {
+                line += 1
+                lineWidth = 0
+            }
+            if lineWidth > 0, lineWidth + spaceWidth + wordWidth > availableWidth {
+                line += 1
+                lineWidth = 0
+            }
+            if line > maxLines, index > pageStart {
+                pages.append(pageStart..<index)
+                pageStart = index
+                line = 1
+                lineWidth = 0
+            }
+            lineWidth += (lineWidth > 0 ? spaceWidth : 0) + wordWidth
+        }
+
+        pages.append(pageStart..<chapter.upperBound)
+        return pages
     }
 }
 
@@ -1069,6 +1136,16 @@ private extension ReaderFont {
         case .serif, .classic: return .serif
         case .monospaced: return .monospaced
         }
+    }
+
+    func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        if self == .monospaced {
+            return UIFont.monospacedSystemFont(ofSize: size, weight: weight)
+        }
+        let base = UIFont.systemFont(ofSize: size, weight: weight)
+        let systemDesign: UIFontDescriptor.SystemDesign = self == .rounded ? .rounded : .serif
+        guard let descriptor = base.fontDescriptor.withDesign(systemDesign) else { return base }
+        return UIFont(descriptor: descriptor, size: size)
     }
 }
 
