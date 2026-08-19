@@ -3,61 +3,120 @@ import SwiftUI
 
 @MainActor
 final class ReaderEngine: ObservableObject {
-    @Published var mode: ReadingMode = .rsvp
+    @Published var mode: ReadingMode = .book {
+        didSet { if mode != oldValue, isPlaying { pause() } }
+    }
     @Published var isPlaying = false
     @Published var currentIndex: Int
     @Published var wpm: Int
     @Published var showControls = true
+    @Published var pendingCheckpoint: DocumentChapter?
+
+    @Published var adaptivePacing: Bool
+    @Published var speedRamping: Bool
+    @Published var comprehensionCheckpoints: Bool
+    @Published var phraseSize: Int
 
     let bookID: UUID
     let tokens: [ReadingToken]
+    let chapters: [DocumentChapter]
     let paragraphRanges: [Range<Int>]
 
     private weak var store: LibraryStore?
     private var playbackTask: Task<Void, Never>?
     private var unsavedWords = 0
     private var activeStart: Date?
+    private var firstPlaybackAt: Date?
+    private let sessionStartedAt = Date()
+    private let sessionStartIndex: Int
+    private var sessionWords = 0
+    private var sessionSeconds = 0.0
+    private var sessionRecorded = false
+    private var backHistory: [Int] = []
+    private var forwardHistory: [Int] = []
 
-    init(book: BookRecord, tokens: [ReadingToken], store: LibraryStore, wpm: Int) {
+    init(
+        book: BookRecord,
+        document: BookDocument,
+        store: LibraryStore,
+        wpm: Int,
+        adaptivePacing: Bool = true,
+        speedRamping: Bool = false,
+        comprehensionCheckpoints: Bool = false,
+        phraseSize: Int = 3
+    ) {
         self.bookID = book.id
-        self.tokens = tokens
-        self.paragraphRanges = Self.makeParagraphRanges(tokens: tokens)
+        self.tokens = document.tokens
+        self.chapters = document.chapters
+        self.paragraphRanges = Self.makeParagraphRanges(tokens: document.tokens)
         self.store = store
-        self.currentIndex = min(max(0, book.currentWordIndex), max(tokens.count - 1, 0))
+        let startingIndex = min(max(0, book.currentWordIndex), max(document.tokens.count - 1, 0))
+        self.currentIndex = startingIndex
+        self.sessionStartIndex = startingIndex
         self.wpm = min(max(10, (wpm / 10) * 10), 2000)
+        self.adaptivePacing = adaptivePacing
+        self.speedRamping = speedRamping
+        self.comprehensionCheckpoints = comprehensionCheckpoints
+        self.phraseSize = min(max(2, phraseSize), 5)
     }
 
     deinit { playbackTask?.cancel() }
 
     var currentWord: String { tokens.indices.contains(currentIndex) ? tokens[currentIndex].text : "" }
+    var currentDisplayText: String {
+        let end = min(tokens.count, currentIndex + playbackStep)
+        guard currentIndex < end else { return "" }
+        return tokens[currentIndex..<end].map(\.text).joined(separator: " ")
+    }
     var progress: Double { tokens.isEmpty ? 0 : min(1, Double(currentIndex + 1) / Double(tokens.count)) }
     var remainingWords: Int { max(0, tokens.count - currentIndex - 1) }
     var estimatedMinutesRemaining: Int {
         guard wpm > 0 else { return 0 }
         return Int(ceil(Double(remainingWords) / Double(wpm)))
     }
+    var currentChapter: DocumentChapter? {
+        chapters.last { $0.startWordIndex <= currentIndex }
+    }
+    var canNavigateBack: Bool { !backHistory.isEmpty }
+    var canNavigateForward: Bool { !forwardHistory.isEmpty }
+    var playbackStep: Int { mode == .phrase ? phraseSize : 1 }
 
     func togglePlayback() { isPlaying ? pause() : play() }
 
     func play() {
-        guard !tokens.isEmpty, !isPlaying else { return }
+        guard mode.isSpeedReading, !tokens.isEmpty, !isPlaying else { return }
         if currentIndex >= tokens.count - 1 { currentIndex = 0 }
         isPlaying = true
+        firstPlaybackAt = firstPlaybackAt ?? Date()
         activeStart = Date()
         playbackTask?.cancel()
         playbackTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled && self.isPlaying {
-                let word = self.currentWord
-                let delay = self.delayNanoseconds(for: word)
+                let end = min(self.tokens.count, self.currentIndex + self.playbackStep)
+                let displayedTokens = Array(self.tokens[self.currentIndex..<end])
+                let delay = self.delayNanoseconds(for: displayedTokens)
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled, self.isPlaying else { break }
                 if self.currentIndex >= self.tokens.count - 1 {
                     self.pause()
                     break
                 }
-                self.currentIndex += 1
-                self.unsavedWords += 1
+                let nextIndex = min(self.tokens.count - 1, self.currentIndex + self.playbackStep)
+                let traversed = nextIndex - self.currentIndex
+                if self.comprehensionCheckpoints,
+                   let checkpoint = self.chapters.first(where: {
+                       $0.startWordIndex > self.currentIndex && $0.startWordIndex <= nextIndex
+                   }) {
+                    let wordsToCheckpoint = checkpoint.startWordIndex - self.currentIndex
+                    self.currentIndex = checkpoint.startWordIndex
+                    self.unsavedWords += wordsToCheckpoint
+                    self.pause()
+                    self.pendingCheckpoint = checkpoint
+                    break
+                }
+                self.currentIndex = nextIndex
+                self.unsavedWords += traversed
                 if self.unsavedWords >= 20 { self.flushProgress(keepActive: true) }
             }
         }
@@ -79,6 +138,31 @@ final class ReaderEngine: ObservableObject {
         if wasPlaying { play() }
     }
 
+    func navigate(to index: Int, recordHistory: Bool = true) {
+        let wasPlaying = isPlaying
+        if wasPlaying { pause() }
+        let target = min(max(0, index), max(tokens.count - 1, 0))
+        if recordHistory, target != currentIndex {
+            backHistory.append(currentIndex)
+            forwardHistory.removeAll()
+        }
+        currentIndex = target
+        store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
+        if wasPlaying { play() }
+    }
+
+    func navigateBack() {
+        guard let target = backHistory.popLast() else { return }
+        forwardHistory.append(currentIndex)
+        navigate(to: target, recordHistory: false)
+    }
+
+    func navigateForward() {
+        guard let target = forwardHistory.popLast() else { return }
+        backHistory.append(currentIndex)
+        navigate(to: target, recordHistory: false)
+    }
+
     func seek(to fraction: Double) {
         let wasPlaying = isPlaying
         if wasPlaying { pause() }
@@ -92,7 +176,47 @@ final class ReaderEngine: ObservableObject {
         wpm = min(max(10, (newValue / 10) * 10), 2000)
     }
 
-    func finishSession() { pause() }
+    func finishSession() {
+        pause()
+        guard !sessionRecorded else { return }
+        sessionRecorded = true
+        if mode == .book, sessionSeconds < 1 {
+            sessionSeconds = Date().timeIntervalSince(sessionStartedAt)
+            sessionWords = max(sessionWords, abs(currentIndex - sessionStartIndex))
+            store?.updateProgress(
+                bookID: bookID,
+                currentWordIndex: currentIndex,
+                wordsTraversedDelta: sessionWords,
+                readingSecondsDelta: sessionSeconds
+            )
+        }
+        store?.addSession(ReadingSession(
+            id: UUID(), bookID: bookID, startedAt: sessionStartedAt, endedAt: Date(),
+            wordsRead: sessionWords, readingSeconds: sessionSeconds, mode: mode
+        ))
+    }
+
+    func submitCheckpoint(rating: Int) {
+        guard pendingCheckpoint != nil else { return }
+        store?.addComprehensionCheck(bookID: bookID, wordIndex: currentIndex, rating: rating)
+        pendingCheckpoint = nil
+    }
+
+    func sentenceRange(containing index: Int) -> ClosedRange<Int> {
+        guard !tokens.isEmpty else { return 0...0 }
+        let safeIndex = min(max(0, index), tokens.count - 1)
+        var start = safeIndex
+        while start > 0, !Self.endsSentence(tokens[start - 1].text) { start -= 1 }
+        var end = safeIndex
+        while end < tokens.count - 1, !Self.endsSentence(tokens[end].text) { end += 1 }
+        return start...end
+    }
+
+    func excerpt(for range: ClosedRange<Int>, limit: Int = 30) -> String {
+        let lower = min(max(0, range.lowerBound), max(tokens.count - 1, 0))
+        let upper = min(max(lower, range.upperBound), max(tokens.count - 1, 0))
+        return tokens[lower...min(upper, lower + limit - 1)].map(\.text).joined(separator: " ")
+    }
 
     private func flushProgress(keepActive: Bool) {
         var seconds = 0.0
@@ -105,19 +229,31 @@ final class ReaderEngine: ObservableObject {
             wordsTraversedDelta: unsavedWords,
             readingSecondsDelta: seconds
         )
+        sessionWords += unsavedWords
+        sessionSeconds += seconds
         unsavedWords = 0
         self.activeStart = keepActive && isPlaying ? Date() : nil
     }
 
-    private func delayNanoseconds(for word: String) -> UInt64 {
-        let base = 60.0 / Double(max(wpm, 10))
-        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func delayNanoseconds(for displayedTokens: [ReadingToken]) -> UInt64 {
+        let rampProgress = min(1, Date().timeIntervalSince(firstPlaybackAt ?? Date()) / 120)
+        let rampFactor = speedRamping ? 0.7 + 0.3 * rampProgress : 1
+        let effectiveWPM = max(10, Double(wpm) * rampFactor)
+        let base = 60.0 / effectiveWPM * Double(max(displayedTokens.count, 1))
+        guard adaptivePacing, let last = displayedTokens.last else {
+            return UInt64(base * 1_000_000_000)
+        }
+        let trimmed = last.text.trimmingCharacters(in: .whitespacesAndNewlines)
         var multiplier = 1.0
         if trimmed.hasSuffix(".") || trimmed.hasSuffix("!") || trimmed.hasSuffix("?") { multiplier = 1.8 }
         else if trimmed.hasSuffix(";") || trimmed.hasSuffix(":") { multiplier = 1.45 }
         else if trimmed.hasSuffix(",") { multiplier = 1.25 }
         if trimmed.count >= 14 { multiplier *= 1.15 }
         return UInt64(base * multiplier * 1_000_000_000)
+    }
+
+    private static func endsSentence(_ word: String) -> Bool {
+        word.hasSuffix(".") || word.hasSuffix("!") || word.hasSuffix("?")
     }
 
     private static func makeParagraphRanges(tokens: [ReadingToken]) -> [Range<Int>] {

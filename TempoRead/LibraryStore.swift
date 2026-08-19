@@ -1,8 +1,11 @@
 import Foundation
+import UIKit
 
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var books: [BookRecord] = []
+    @Published private(set) var activity = ReaderActivity()
+    @Published private(set) var coverImages: [UUID: UIImage] = [:]
     @Published var isImporting = false
     @Published var importStatus: String?
     @Published var importError: String?
@@ -26,6 +29,103 @@ final class LibraryStore: ObservableObject {
 
     func text(for book: BookRecord) throws -> String {
         try String(contentsOf: textsDirectory.appendingPathComponent(book.textFileName), encoding: .utf8)
+    }
+
+    func document(for book: BookRecord) throws -> BookDocument {
+        let url = documentsDirectory.appendingPathComponent("\(book.id.uuidString).json")
+        if let data = try? Data(contentsOf: url),
+           let document = try? JSONDecoder().decode(BookDocument.self, from: data) {
+            return document
+        }
+        let document = BookDocument.build(text: try text(for: book))
+        try? saveDocument(document, bookID: book.id)
+        return document
+    }
+
+    func coverImage(for book: BookRecord) -> UIImage? {
+        coverImages[book.id]
+    }
+
+    func annotations(for bookID: UUID) -> [ReadingAnnotation] {
+        activity.annotations.filter { $0.bookID == bookID }.sorted { $0.startWordIndex < $1.startWordIndex }
+    }
+
+    func sessions(for bookID: UUID? = nil) -> [ReadingSession] {
+        guard let bookID else { return activity.sessions }
+        return activity.sessions.filter { $0.bookID == bookID }
+    }
+
+    func addAnnotation(
+        bookID: UUID,
+        kind: AnnotationKind,
+        range: ClosedRange<Int>,
+        excerpt: String,
+        note: String? = nil,
+        colorName: String = "yellow"
+    ) {
+        activity.annotations.append(ReadingAnnotation(
+            id: UUID(), bookID: bookID, kind: kind,
+            startWordIndex: range.lowerBound, endWordIndex: range.upperBound,
+            colorName: colorName, note: note, excerpt: excerpt, createdAt: Date()
+        ))
+        saveActivity()
+    }
+
+    func deleteAnnotation(_ annotation: ReadingAnnotation) {
+        activity.annotations.removeAll { $0.id == annotation.id }
+        saveActivity()
+    }
+
+    func addSession(_ session: ReadingSession) {
+        guard session.readingSeconds >= 1 || session.wordsRead > 0 else { return }
+        activity.sessions.append(session)
+        saveActivity()
+    }
+
+    func addComprehensionCheck(bookID: UUID, wordIndex: Int, rating: Int) {
+        activity.comprehensionChecks.append(ComprehensionCheck(
+            id: UUID(), bookID: bookID, wordIndex: wordIndex,
+            rating: min(max(rating, 1), 5), createdAt: Date()
+        ))
+        saveActivity()
+    }
+
+    func setStatus(_ status: BookStatus, for bookID: UUID) {
+        guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
+        books[index].status = status
+        books[index].completedAt = status == .finished ? (books[index].completedAt ?? Date()) : nil
+        save()
+    }
+
+    func setCollection(_ collection: String?, for bookID: UUID) {
+        guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
+        let cleaned = collection?.trimmingCharacters(in: .whitespacesAndNewlines)
+        books[index].collection = cleaned?.isEmpty == false ? cleaned : nil
+        save()
+    }
+
+    var collections: [String] {
+        Array(Set(books.compactMap(\.collection))).sorted()
+    }
+
+    func readingSeconds(on date: Date, calendar: Calendar = .current) -> Double {
+        activity.sessions.filter { calendar.isDate($0.startedAt, inSameDayAs: date) }
+            .reduce(0) { $0 + $1.readingSeconds }
+    }
+
+    var currentStreak: Int {
+        let calendar = Calendar.current
+        var day = calendar.startOfDay(for: Date())
+        if readingSeconds(on: day) < 1, let previous = calendar.date(byAdding: .day, value: -1, to: day) {
+            day = previous
+        }
+        var count = 0
+        while readingSeconds(on: day) >= 1 {
+            count += 1
+            guard let previous = calendar.date(byAdding: .day, value: -1, to: day) else { break }
+            day = previous
+        }
+        return count
     }
 
     func importDocument(from externalURL: URL) async {
@@ -74,6 +174,8 @@ final class LibraryStore: ObservableObject {
             .appendingPathExtension(externalURL.pathExtension.lowercased())
         let textFileName = "\(id.uuidString).txt"
         let textURL = textsDirectory.appendingPathComponent(textFileName)
+        let documentURL = documentsDirectory.appendingPathComponent("\(id.uuidString).json")
+        let coverURL = coversDirectory.appendingPathComponent("\(id.uuidString).cover")
 
         do {
             if fileManager.fileExists(atPath: localSource.path) {
@@ -90,10 +192,15 @@ final class LibraryStore: ObservableObject {
             }.value
 
             let normalized = TextTools.normalize(parsed.text)
-            let words = TextTools.words(from: normalized)
-            guard !words.isEmpty else { throw ReaderError.emptyDocument }
+            let document = BookDocument.build(text: normalized, parsedChapters: parsed.chapters)
+            guard !document.tokens.isEmpty else { throw ReaderError.emptyDocument }
 
             try normalized.write(to: textURL, atomically: true, encoding: .utf8)
+            try saveDocument(document, bookID: id)
+            if let coverData = parsed.coverData {
+                try coverData.write(to: coverURL, options: .atomic)
+                if let image = UIImage(data: coverData) { coverImages[id] = image }
+            }
 
             let book = BookRecord(
                 id: id,
@@ -104,7 +211,7 @@ final class LibraryStore: ObservableObject {
                 format: format,
                 importedAt: Date(),
                 lastReadAt: nil,
-                totalWords: words.count,
+                totalWords: document.tokens.count,
                 sourcePageCount: parsed.pageCount,
                 currentWordIndex: 0,
                 totalWordsTraversed: 0,
@@ -117,6 +224,8 @@ final class LibraryStore: ObservableObject {
         } catch {
             try? fileManager.removeItem(at: localSource)
             try? fileManager.removeItem(at: textURL)
+            try? fileManager.removeItem(at: documentURL)
+            try? fileManager.removeItem(at: coverURL)
             throw error
         }
     }
@@ -127,6 +236,11 @@ final class LibraryStore: ObservableObject {
         books[index].totalWordsTraversed += max(0, wordsTraversedDelta)
         books[index].readingSeconds += max(0, readingSecondsDelta)
         books[index].lastReadAt = Date()
+        books[index].status = .reading
+        if books[index].currentWordIndex >= books[index].totalWords - 1 {
+            books[index].status = .finished
+            books[index].completedAt = books[index].completedAt ?? Date()
+        }
         save()
     }
 
@@ -134,18 +248,26 @@ final class LibraryStore: ObservableObject {
         guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
         books[index].currentWordIndex = min(max(0, currentWordIndex), max(books[index].totalWords - 1, 0))
         books[index].lastReadAt = Date()
+        if books[index].status != .finished { books[index].status = .reading }
         save()
     }
 
     func delete(_ book: BookRecord) {
         books.removeAll { $0.id == book.id }
         try? fileManager.removeItem(at: textsDirectory.appendingPathComponent(book.textFileName))
+        try? fileManager.removeItem(at: documentsDirectory.appendingPathComponent("\(book.id.uuidString).json"))
+        try? fileManager.removeItem(at: coversDirectory.appendingPathComponent("\(book.id.uuidString).cover"))
+        coverImages.removeValue(forKey: book.id)
+        activity.annotations.removeAll { $0.bookID == book.id }
+        activity.sessions.removeAll { $0.bookID == book.id }
+        activity.comprehensionChecks.removeAll { $0.bookID == book.id }
         let sourceBase = sourcesDirectory.appendingPathComponent(book.id.uuidString)
         if let files = try? fileManager.contentsOfDirectory(at: sourcesDirectory, includingPropertiesForKeys: nil) {
             for url in files where url.deletingPathExtension().lastPathComponent == sourceBase.lastPathComponent {
                 try? fileManager.removeItem(at: url)
             }
         }
+        saveActivity()
         save()
     }
 
@@ -154,11 +276,16 @@ final class LibraryStore: ObservableObject {
     }
     private var textsDirectory: URL { rootDirectory.appendingPathComponent("Texts", isDirectory: true) }
     private var sourcesDirectory: URL { rootDirectory.appendingPathComponent("Sources", isDirectory: true) }
+    private var documentsDirectory: URL { rootDirectory.appendingPathComponent("Documents", isDirectory: true) }
+    private var coversDirectory: URL { rootDirectory.appendingPathComponent("Covers", isDirectory: true) }
     private var metadataURL: URL { rootDirectory.appendingPathComponent("library.json") }
+    private var activityURL: URL { rootDirectory.appendingPathComponent("activity.json") }
 
     private func ensureDirectories() throws {
         try fileManager.createDirectory(at: textsDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: sourcesDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
     }
 
     private func load() {
@@ -168,6 +295,16 @@ final class LibraryStore: ObservableObject {
             books = try JSONDecoder().decode([BookRecord].self, from: data)
         } catch {
             books = []
+        }
+        if let data = try? Data(contentsOf: activityURL),
+           let savedActivity = try? JSONDecoder().decode(ReaderActivity.self, from: data) {
+            activity = savedActivity
+        }
+        for book in books {
+            let url = coversDirectory.appendingPathComponent("\(book.id.uuidString).cover")
+            if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
+                coverImages[book.id] = image
+            }
         }
     }
 
@@ -180,6 +317,23 @@ final class LibraryStore: ObservableObject {
             try data.write(to: metadataURL, options: .atomic)
         } catch {
             print("TempoRead metadata save failed: \(error)")
+        }
+    }
+
+    private func saveDocument(_ document: BookDocument, bookID: UUID) throws {
+        try ensureDirectories()
+        let data = try JSONEncoder().encode(document)
+        try data.write(to: documentsDirectory.appendingPathComponent("\(bookID.uuidString).json"), options: .atomic)
+    }
+
+    private func saveActivity() {
+        do {
+            try ensureDirectories()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(activity).write(to: activityURL, options: .atomic)
+        } catch {
+            print("TempoRead activity save failed: \(error)")
         }
     }
 

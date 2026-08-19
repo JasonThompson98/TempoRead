@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import UIKit
 import ZIPFoundation
 
 struct DocumentParser {
@@ -15,15 +16,29 @@ struct DocumentParser {
 struct PDFImporter {
     static func parse(url: URL) throws -> ParsedDocument {
         guard let document = PDFDocument(url: url) else { throw ReaderError.unreadablePDF }
-        let text = document.string ?? ""
+        var chunks: [String] = []
+        var chapters: [ParsedChapter] = []
+        var wordOffset = 0
+        for pageIndex in 0..<document.pageCount {
+            guard let pageText = document.page(at: pageIndex)?.string, !pageText.isEmpty else { continue }
+            chapters.append(ParsedChapter(title: "Page \(pageIndex + 1)", startWordIndex: wordOffset))
+            chunks.append(pageText)
+            wordOffset += TextTools.words(from: pageText).count
+        }
+        let text = chunks.joined(separator: "\n\n")
         guard !TextTools.words(from: text).isEmpty else { throw ReaderError.unreadablePDF }
         let title = document.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String
         let author = document.documentAttributes?[PDFDocumentAttribute.authorAttribute] as? String
+        let coverData = document.page(at: 0)?
+            .thumbnail(of: CGSize(width: 480, height: 720), for: .mediaBox)
+            .jpegData(compressionQuality: 0.86)
         return ParsedDocument(
             title: title?.isEmpty == false ? title! : url.deletingPathExtension().lastPathComponent,
             author: author,
             text: text,
-            pageCount: document.pageCount
+            pageCount: document.pageCount,
+            chapters: chapters,
+            coverData: coverData
         )
     }
 }
@@ -44,6 +59,8 @@ struct EPUBImporter {
         let basePath = (opfPath as NSString).deletingLastPathComponent
 
         var chunks: [String] = []
+        var chapters: [ParsedChapter] = []
+        var wordOffset = 0
         let spinePaths = package.spine.compactMap { id in
             package.manifest[id].map { join(basePath: basePath, relative: $0) }
         }
@@ -62,17 +79,37 @@ struct EPUBImporter {
             if let data = try read(path: path, archive: archive),
                let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
                 let text = TextTools.htmlToText(html)
-                if !text.isEmpty { chunks.append(text) }
+                if !text.isEmpty {
+                    let title = TextTools.firstHeading(from: html)
+                        ?? "Chapter \(chapters.count + 1)"
+                    chapters.append(ParsedChapter(title: title, startWordIndex: wordOffset))
+                    chunks.append(text)
+                    wordOffset += TextTools.words(from: text).count
+                }
             }
         }
 
         let text = chunks.joined(separator: "\n\n")
         guard !TextTools.words(from: text).isEmpty else { throw ReaderError.emptyDocument }
+        let declaredCoverPath = package.coverHref.map { join(basePath: basePath, relative: $0) }
+        let coverPath = declaredCoverPath ?? archive.map(\.path).first { path in
+            let lower = path.lowercased()
+            return lower.contains("cover")
+                && (lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") || lower.hasSuffix(".webp"))
+        }
+        let coverData: Data?
+        if let coverPath {
+            coverData = try read(path: coverPath, archive: archive)
+        } else {
+            coverData = nil
+        }
         return ParsedDocument(
             title: package.title ?? url.deletingPathExtension().lastPathComponent,
             author: package.author,
             text: text,
-            pageCount: nil
+            pageCount: nil,
+            chapters: chapters,
+            coverData: coverData
         )
     }
 
@@ -121,6 +158,8 @@ private struct EPUBPackage {
     var author: String?
     var manifest: [String: String] = [:]
     var spine: [String] = []
+    var coverID: String?
+    var coverHref: String?
 }
 
 private final class PackageXMLParser: NSObject, XMLParserDelegate {
@@ -143,8 +182,13 @@ private final class PackageXMLParser: NSObject, XMLParserDelegate {
             buffer = ""
         } else if lower.hasSuffix("item"), let id = attributeDict["id"], let href = attributeDict["href"] {
             result.manifest[id] = href
+            if attributeDict["properties"]?.split(separator: " ").contains("cover-image") == true {
+                result.coverHref = href
+            }
         } else if lower.hasSuffix("itemref"), let idref = attributeDict["idref"] {
             result.spine.append(idref)
+        } else if lower.hasSuffix("meta"), attributeDict["name"]?.lowercased() == "cover" {
+            result.coverID = attributeDict["content"]
         }
     }
 
@@ -160,6 +204,12 @@ private final class PackageXMLParser: NSObject, XMLParserDelegate {
         if lower.hasSuffix("creator"), result.author == nil, !value.isEmpty { result.author = value }
         currentTextElement = nil
         buffer = ""
+    }
+
+    func parserDidEndDocument(_ parser: XMLParser) {
+        if result.coverHref == nil, let coverID = result.coverID {
+            result.coverHref = result.manifest[coverID]
+        }
     }
 }
 
@@ -279,10 +329,10 @@ extension Data {
 
     fileprivate func uint32BE(at offset: Int) -> UInt32 {
         guard offset + 3 < count else { return 0 }
-        return (UInt32(self[offset]) << 24)
-            | (UInt32(self[offset + 1]) << 16)
-            | (UInt32(self[offset + 2]) << 8)
-            | UInt32(self[offset + 3])
+        return (UInt32(self[offset]) << 24) |
+            (UInt32(self[offset + 1]) << 16) |
+            (UInt32(self[offset + 2]) << 8) |
+            UInt32(self[offset + 3])
     }
 }
 
@@ -353,6 +403,38 @@ struct TextTools {
         }
         flush()
         return tokens
+    }
+
+    static func inferredChapters(from tokens: [ReadingToken]) -> [DocumentChapter] {
+        guard !tokens.isEmpty else { return [] }
+        var starts = [0]
+        for index in tokens.indices.dropFirst() where tokens[index].startsParagraph {
+            starts.append(index)
+        }
+
+        var chapters: [DocumentChapter] = []
+        for (offset, start) in starts.enumerated() {
+            let end = offset + 1 < starts.count ? starts[offset + 1] : tokens.count
+            let paragraph = tokens[start..<end]
+            guard paragraph.count <= 14, paragraph.contains(where: \.isEmphasized) else { continue }
+            let title = paragraph.map(\.text).joined(separator: " ")
+            guard title.count <= 120 else { continue }
+            chapters.append(DocumentChapter(id: UUID(), title: title, startWordIndex: start))
+        }
+        return chapters
+    }
+
+    static func firstHeading(from html: String) -> String? {
+        let patterns = ["(?is)<h[1-3][^>]*>(.*?)</h[1-3]>", "(?is)<title[^>]*>(.*?)</title>"]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                  match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: html) else { continue }
+            let title = words(from: htmlToText(String(html[range]))).joined(separator: " ")
+            if !title.isEmpty { return title }
+        }
+        return nil
     }
 
     private static let emphasisStart = "\u{E000}"

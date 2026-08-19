@@ -6,19 +6,36 @@ struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("readerWPM") private var storedWPM = 300
-    @AppStorage("readingMode") private var storedMode = ReadingMode.rsvp.rawValue
+    @AppStorage("readingMode") private var storedMode = ReadingMode.book.rawValue
     @AppStorage("rsvpFontSize") private var rsvpFontSize = 58.0
     @AppStorage("guidedFontSize") private var guidedFontSize = 24.0
+    @AppStorage("readerTheme") private var themeName = ReaderTheme.system.rawValue
+    @AppStorage("readerFont") private var fontName = ReaderFont.rounded.rawValue
+    @AppStorage("readerMargin") private var readerMargin = 20.0
+    @AppStorage("readerLineSpacing") private var readerLineSpacing = 8.0
+    @AppStorage("readerBoldText") private var readerBoldText = false
+    @AppStorage("bookFlow") private var bookFlow = "scroll"
+    @AppStorage("readerBrightness") private var readerBrightness = 1.0
+    @AppStorage("adaptivePacing") private var adaptivePacing = true
+    @AppStorage("speedRamping") private var speedRamping = false
+    @AppStorage("comprehensionCheckpoints") private var comprehensionCheckpoints = false
+    @AppStorage("phraseSize") private var phraseSize = 3
 
     let bookID: UUID
     @StateObject private var holder = EngineHolder()
     @State private var showSpeed = false
     @State private var showInfo = false
+    @State private var showNavigation = false
+    @State private var showAppearance = false
+    @State private var annotationIndex: Int?
     @State private var loadError: String?
+
+    private var theme: ReaderTheme { ReaderTheme(rawValue: themeName) ?? .system }
+    private var readerFont: ReaderFont { ReaderFont(rawValue: fontName) ?? .rounded }
 
     var body: some View {
         ZStack {
-            Color(uiColor: .systemBackground).ignoresSafeArea()
+            theme.backgroundColor.ignoresSafeArea()
             if let engine = holder.engine, let book = store.book(id: bookID) {
                 reader(engine: engine, book: book)
             } else if let loadError {
@@ -32,6 +49,12 @@ struct ReaderView: View {
             if phase != .active { holder.engine?.pause() }
         }
         .onDisappear { holder.engine?.finishSession() }
+        .preferredColorScheme(theme.preferredColorScheme)
+        .overlay {
+            Color.black.opacity(max(0, 1 - readerBrightness) * 0.65)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder
@@ -39,10 +62,31 @@ struct ReaderView: View {
         VStack(spacing: 0) {
             topBar(engine: engine, book: book)
             Group {
-                if engine.mode == .rsvp {
+                if engine.mode == .book {
+                    BookReaderPane(
+                        engine: engine,
+                        fontSize: guidedFontSize,
+                        font: readerFont,
+                        boldText: readerBoldText,
+                        margin: readerMargin,
+                        lineSpacing: readerLineSpacing,
+                        flow: bookFlow,
+                        foreground: theme.foregroundColor,
+                        annotationIndex: $annotationIndex
+                    )
+                } else if engine.mode == .rsvp {
                     RSVPReaderPane(engine: engine, fontSize: rsvpFontSize)
+                } else if engine.mode == .phrase {
+                    PhraseReaderPane(engine: engine, fontSize: rsvpFontSize)
                 } else {
-                    GuidedReaderPane(engine: engine, fontSize: guidedFontSize)
+                    GuidedReaderPane(
+                        engine: engine,
+                        fontSize: guidedFontSize,
+                        font: readerFont,
+                        boldText: readerBoldText,
+                        margin: readerMargin,
+                        lineSpacing: readerLineSpacing
+                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -51,6 +95,21 @@ struct ReaderView: View {
         .environmentObject(engine)
         .sheet(isPresented: $showSpeed) { speedSheet(engine: engine) }
         .sheet(isPresented: $showInfo) { bookInfo(book: book, engine: engine) }
+        .sheet(isPresented: $showNavigation) { ReaderNavigationSheet(engine: engine) }
+        .sheet(isPresented: $showAppearance) { appearanceSheet(engine: engine) }
+        .sheet(isPresented: Binding(
+            get: { annotationIndex != nil },
+            set: { if !$0 { annotationIndex = nil } }
+        )) {
+            if let index = annotationIndex { AnnotationSheet(engine: engine, wordIndex: index) }
+        }
+        .sheet(item: Binding(
+            get: { engine.pendingCheckpoint },
+            set: { if $0 == nil { engine.pendingCheckpoint = nil } }
+        )) { chapter in
+            ComprehensionSheet(chapter: chapter) { rating in engine.submitCheckpoint(rating: rating) }
+                .interactiveDismissDisabled()
+        }
     }
 
     private func topBar(engine: ReaderEngine, book: BookRecord) -> some View {
@@ -67,14 +126,29 @@ struct ReaderView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(book.title).font(.headline).lineLimit(1)
-                Text("\(book.progressPercent)% • \(engine.estimatedMinutesRemaining) min left")
+                Text(engine.currentChapter?.title ?? "\(book.progressPercent)% • \(engine.estimatedMinutesRemaining) min left")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button { showInfo = true } label: {
-                Image(systemName: "info.circle")
-                    .frame(width: 36, height: 36)
+            Button { engine.navigateBack() } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .frame(width: 32, height: 36)
+            }
+            .disabled(!engine.canNavigateBack)
+            Button { showNavigation = true } label: {
+                Image(systemName: "list.bullet")
+                    .frame(width: 32, height: 36)
+            }
+            Menu {
+                Button { engine.navigateForward() } label: { Label("Return Forward", systemImage: "arrow.uturn.forward") }
+                    .disabled(!engine.canNavigateForward)
+                Button { addBookmark(engine: engine) } label: { Label("Add Bookmark", systemImage: "bookmark") }
+                Button { showAppearance = true } label: { Label("Themes & Settings", systemImage: "textformat.size") }
+                Button { showInfo = true } label: { Label("Book Details", systemImage: "info.circle") }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .frame(width: 32, height: 36)
             }
         }
         .padding(.horizontal, 16)
@@ -97,12 +171,13 @@ struct ReaderView: View {
             }
 
             Picker("Mode", selection: $holder.modeBinding) {
-                ForEach(ReadingMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                ForEach(ReadingMode.allCases) { mode in Text(mode.shortLabel).tag(mode) }
             }
             .pickerStyle(.segmented)
             .onChange(of: holder.modeBinding) { _, mode in storedMode = mode.rawValue }
 
-            HStack(spacing: 18) {
+            if engine.mode.isSpeedReading {
+                HStack(spacing: 18) {
                 Button { engine.jump(by: -25) } label: {
                     Image(systemName: "gobackward")
                         .font(.title3)
@@ -124,9 +199,9 @@ struct ReaderView: View {
                         .frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("Forward 25 words")
-            }
+                }
 
-            HStack(spacing: 8) {
+                HStack(spacing: 8) {
                 Button { changeWPM(engine, by: -10) } label: {
                     Image(systemName: "minus")
                         .frame(width: 38, height: 38)
@@ -172,6 +247,17 @@ struct ReaderView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Increase text size")
+                }
+            } else {
+                HStack {
+                    Label(engine.currentChapter?.title ?? "Reading", systemImage: "book.pages")
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    Spacer()
+                    Button { addBookmark(engine: engine) } label: { Image(systemName: "bookmark") }
+                    Button { showAppearance = true } label: { Image(systemName: "textformat.size") }
+                }
+                .frame(minHeight: 40)
             }
         }
         .padding(.horizontal, 18)
@@ -186,10 +272,79 @@ struct ReaderView: View {
     }
 
     private func changeTextSize(for mode: ReadingMode, by delta: Double) {
-        if mode == .rsvp {
+        if mode == .rsvp || mode == .phrase {
             rsvpFontSize = min(max(rsvpFontSize + delta, 36), 84)
         } else {
             guidedFontSize = min(max(guidedFontSize + delta, 18), 38)
+        }
+    }
+
+    private func addBookmark(engine: ReaderEngine) {
+        let range = engine.currentIndex...engine.currentIndex
+        store.addAnnotation(
+            bookID: engine.bookID,
+            kind: .bookmark,
+            range: range,
+            excerpt: engine.excerpt(for: range)
+        )
+    }
+
+    private func appearanceSheet(engine: ReaderEngine) -> some View {
+        NavigationStack {
+            Form {
+                Section("Theme") {
+                    Picker("Page theme", selection: $themeName) {
+                        ForEach(ReaderTheme.allCases) { theme in Text(theme.rawValue).tag(theme.rawValue) }
+                    }
+                    .pickerStyle(.segmented)
+                    VStack(alignment: .leading) {
+                        Label("Page brightness", systemImage: "sun.max")
+                        Slider(value: $readerBrightness, in: 0.35...1)
+                    }
+                }
+                Section("Typography") {
+                    Picker("Font", selection: $fontName) {
+                        ForEach(ReaderFont.allCases) { font in Text(font.rawValue).tag(font.rawValue) }
+                    }
+                    Toggle("Bold text", isOn: $readerBoldText)
+                    LabeledContent("Text size") {
+                        HStack {
+                            Button { changeTextSize(for: engine.mode, by: -1) } label: { Image(systemName: "minus") }
+                            Text("\(Int(engine.mode == .rsvp || engine.mode == .phrase ? rsvpFontSize : guidedFontSize))")
+                                .monospacedDigit()
+                            Button { changeTextSize(for: engine.mode, by: 1) } label: { Image(systemName: "plus") }
+                        }
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Margins").font(.caption).foregroundStyle(.secondary)
+                        Slider(value: $readerMargin, in: 8...42, step: 1)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Line spacing").font(.caption).foregroundStyle(.secondary)
+                        Slider(value: $readerLineSpacing, in: 2...18, step: 1)
+                    }
+                }
+                Section("Book navigation") {
+                    Picker("Reading flow", selection: $bookFlow) {
+                        Label("Scroll", systemImage: "scroll").tag("scroll")
+                        Label("Pages", systemImage: "book.pages").tag("pages")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("Speed reading") {
+                    Toggle("Adaptive punctuation pacing", isOn: $adaptivePacing)
+                        .onChange(of: adaptivePacing) { _, value in engine.adaptivePacing = value }
+                    Toggle("Ramp up speed gradually", isOn: $speedRamping)
+                        .onChange(of: speedRamping) { _, value in engine.speedRamping = value }
+                    Toggle("Chapter comprehension checks", isOn: $comprehensionCheckpoints)
+                        .onChange(of: comprehensionCheckpoints) { _, value in engine.comprehensionCheckpoints = value }
+                    Stepper("Phrase size: \(phraseSize) words", value: $phraseSize, in: 2...5)
+                        .onChange(of: phraseSize) { _, value in engine.phraseSize = value }
+                }
+            }
+            .navigationTitle("Themes & Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showAppearance = false } } }
         }
     }
 
@@ -268,10 +423,18 @@ struct ReaderView: View {
     private func loadEngine() {
         guard holder.engine == nil, let book = store.book(id: bookID) else { return }
         do {
-            let text = try store.text(for: book)
-            let tokens = TextTools.readingTokens(from: text)
-            holder.engine = ReaderEngine(book: book, tokens: tokens, store: store, wpm: storedWPM)
-            holder.engine?.mode = ReadingMode(rawValue: storedMode) ?? .rsvp
+            let document = try store.document(for: book)
+            holder.engine = ReaderEngine(
+                book: book,
+                document: document,
+                store: store,
+                wpm: storedWPM,
+                adaptivePacing: adaptivePacing,
+                speedRamping: speedRamping,
+                comprehensionCheckpoints: comprehensionCheckpoints,
+                phraseSize: phraseSize
+            )
+            holder.engine?.mode = ReadingMode(rawValue: storedMode) ?? .book
         } catch {
             loadError = error.localizedDescription
         }
@@ -328,16 +491,150 @@ private struct RSVPReaderPane: View {
     }
 }
 
-private struct GuidedReaderPane: View {
+private struct PhraseReaderPane: View {
     @ObservedObject var engine: ReaderEngine
     let fontSize: Double
 
     var body: some View {
+        VStack(spacing: 22) {
+            Spacer()
+            Text(engine.currentDisplayText)
+                .font(.system(size: fontSize * 0.72, weight: .semibold, design: .rounded))
+                .multilineTextAlignment(.center)
+                .minimumScaleFactor(0.5)
+                .padding(.horizontal, 28)
+            Text("\(engine.playbackStep)-word phrases")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture { engine.togglePlayback() }
+    }
+}
+
+private struct BookReaderPane: View {
+    @EnvironmentObject private var store: LibraryStore
+    @ObservedObject var engine: ReaderEngine
+    let fontSize: Double
+    let font: ReaderFont
+    let boldText: Bool
+    let margin: Double
+    let lineSpacing: Double
+    let flow: String
+    let foreground: Color
+    @Binding var annotationIndex: Int?
+
+    var body: some View {
+        let annotations = store.annotations(for: engine.bookID)
+        if flow == "pages" {
+            pagedReader(annotations: annotations)
+        } else {
+            scrollingReader(annotations: annotations)
+        }
+    }
+
+    private func scrollingReader(annotations: [ReadingAnnotation]) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
                     ForEach(engine.paragraphRanges.indices, id: \.self) { paragraph in
-                        WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: 8) {
+                        WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
+                            ForEach(engine.paragraphRanges[paragraph], id: \.self) { index in
+                                bookWord(at: index, annotations: annotations)
+                                    .id(index)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, margin)
+                .padding(.vertical, 40)
+            }
+            .onAppear { proxy.scrollTo(engine.currentIndex, anchor: .center) }
+            .onChange(of: engine.currentIndex) { _, index in proxy.scrollTo(index, anchor: .center) }
+        }
+    }
+
+    private func pagedReader(annotations: [ReadingAnnotation]) -> some View {
+        let pages = pageRanges
+        return TabView(selection: Binding(
+            get: { min(engine.currentIndex / 160, max(pages.count - 1, 0)) },
+            set: { page in
+                guard pages.indices.contains(page) else { return }
+                engine.navigate(to: pages[page].lowerBound)
+            }
+        )) {
+            ForEach(pages.indices, id: \.self) { page in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
+                        ForEach(paragraphSlices(in: pages[page]), id: \.lowerBound) { range in
+                            WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
+                                ForEach(range, id: \.self) { index in
+                                    bookWord(at: index, annotations: annotations)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, margin)
+                    .padding(.vertical, 36)
+                }
+                .tag(page)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .automatic))
+    }
+
+    private var pageRanges: [Range<Int>] {
+        stride(from: 0, to: engine.tokens.count, by: 160).map {
+            $0..<min($0 + 160, engine.tokens.count)
+        }
+    }
+
+    private func paragraphSlices(in page: Range<Int>) -> [Range<Int>] {
+        engine.paragraphRanges.compactMap { paragraph in
+            let lower = max(paragraph.lowerBound, page.lowerBound)
+            let upper = min(paragraph.upperBound, page.upperBound)
+            return lower < upper ? lower..<upper : nil
+        }
+    }
+
+    private func bookWord(at index: Int, annotations: [ReadingAnnotation]) -> some View {
+        let token = engine.tokens[index]
+        return Text(token.text)
+            .font(.system(
+                size: fontSize,
+                weight: boldText || token.isEmphasized ? .semibold : .regular,
+                design: font.design
+            ))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 2)
+            .padding(.vertical, 1)
+            .background(annotationColor(at: index, annotations: annotations))
+            .onTapGesture { engine.navigate(to: index) }
+            .onLongPressGesture { annotationIndex = index }
+    }
+
+    private func annotationColor(at index: Int, annotations: [ReadingAnnotation]) -> Color {
+        annotations.contains { $0.kind != .bookmark && ($0.startWordIndex...$0.endWordIndex).contains(index) }
+            ? Color.yellow.opacity(0.28) : Color.clear
+    }
+}
+
+private struct GuidedReaderPane: View {
+    @ObservedObject var engine: ReaderEngine
+    let fontSize: Double
+    let font: ReaderFont
+    let boldText: Bool
+    let margin: Double
+    let lineSpacing: Double
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
+                    ForEach(engine.paragraphRanges.indices, id: \.self) { paragraph in
+                        WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
                             ForEach(engine.paragraphRanges[paragraph], id: \.self) { index in
                                 guidedWord(at: index)
                                     .id(index)
@@ -345,7 +642,7 @@ private struct GuidedReaderPane: View {
                         }
                     }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, margin)
                 .padding(.vertical, 40)
             }
             .onChange(of: engine.currentIndex) { _, newValue in
@@ -362,8 +659,8 @@ private struct GuidedReaderPane: View {
         return Text(token.text)
             .font(.system(
                 size: fontSize,
-                weight: token.isEmphasized ? .semibold : .regular,
-                design: .rounded
+                weight: boldText || token.isEmphasized ? .semibold : .regular,
+                design: font.design
             ))
             .foregroundStyle(index == engine.currentIndex ? Color.primary : Color.secondary)
             .padding(.horizontal, 3)
@@ -426,5 +723,223 @@ private struct WordWrapLayout: Layout {
             CGSize(width: min(usedWidth, width), height: cursor.y + lineHeight),
             positions
         )
+    }
+}
+
+private struct ReaderNavigationSheet: View {
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var engine: ReaderEngine
+    @State private var tab: NavigationTab = .contents
+    @State private var query = ""
+
+    private var searchResults: [Int] {
+        let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+        return engine.tokens.indices.filter {
+            engine.tokens[$0].text.localizedCaseInsensitiveContains(cleaned)
+        }.prefix(100).map { $0 }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("Navigation", selection: $tab) {
+                    ForEach(NavigationTab.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .padding()
+
+                List {
+                    switch tab {
+                    case .contents:
+                        ForEach(engine.chapters) { chapter in
+                            Button {
+                                engine.navigate(to: chapter.startWordIndex)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(chapter.title).foregroundStyle(.primary)
+                                    Spacer()
+                                    if chapter.id == engine.currentChapter?.id { Image(systemName: "location.fill") }
+                                }
+                            }
+                        }
+                    case .search:
+                        ForEach(searchResults, id: \.self) { index in
+                            Button {
+                                engine.navigate(to: index)
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(engine.tokens[index].text).font(.headline)
+                                    Text(engine.excerpt(for: max(0, index - 5)...min(engine.tokens.count - 1, index + 12)))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                        }
+                    case .annotations:
+                        ForEach(store.annotations(for: engine.bookID)) { annotation in
+                            Button {
+                                engine.navigate(to: annotation.startWordIndex)
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Label(annotation.kind.title, systemImage: annotation.kind.systemImage)
+                                        .font(.headline)
+                                    Text(annotation.note?.isEmpty == false ? annotation.note! : annotation.excerpt)
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                                }
+                            }
+                            .swipeActions {
+                                Button(role: .destructive) { store.deleteAnnotation(annotation) } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .searchable(text: $query, prompt: "Search this book")
+            }
+            .navigationTitle("Book Navigation")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+private enum NavigationTab: String, CaseIterable, Identifiable {
+    case contents = "Contents"
+    case search = "Search"
+    case annotations = "Notes"
+    var id: String { rawValue }
+}
+
+private struct AnnotationSheet: View {
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var engine: ReaderEngine
+    let wordIndex: Int
+    @State private var note = ""
+
+    private var sentenceRange: ClosedRange<Int> { engine.sentenceRange(containing: wordIndex) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Selection") {
+                    Text(engine.excerpt(for: sentenceRange))
+                }
+                Section {
+                    Button { save(.bookmark, range: wordIndex...wordIndex) } label: {
+                        Label("Bookmark this location", systemImage: "bookmark")
+                    }
+                    Button { save(.highlight, range: sentenceRange) } label: {
+                        Label("Highlight sentence", systemImage: "highlighter")
+                    }
+                }
+                Section("Note") {
+                    TextField("Add a thought…", text: $note, axis: .vertical)
+                        .lineLimit(3...8)
+                    Button("Save Note") { save(.note, range: sentenceRange) }
+                        .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .navigationTitle("Annotate")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Cancel") { dismiss() } } }
+        }
+    }
+
+    private func save(_ kind: AnnotationKind, range: ClosedRange<Int>) {
+        store.addAnnotation(
+            bookID: engine.bookID,
+            kind: kind,
+            range: range,
+            excerpt: engine.excerpt(for: range),
+            note: kind == .note ? note : nil
+        )
+        dismiss()
+    }
+}
+
+private struct ComprehensionSheet: View {
+    let chapter: DocumentChapter
+    let submit: (Int) -> Void
+
+    var body: some View {
+        VStack(spacing: 22) {
+            Image(systemName: "brain.head.profile").font(.system(size: 42)).foregroundStyle(.tint)
+            VStack(spacing: 6) {
+                Text("Quick comprehension check").font(.title2.bold())
+                Text("Before \(chapter.title), how well did you understand the previous section?")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                ForEach(1...5, id: \.self) { rating in
+                    Button("\(rating)") { submit(rating) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            Text("1 = lost • 5 = completely clear").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(28)
+        .presentationDetents([.medium])
+    }
+}
+
+private extension AnnotationKind {
+    var title: String {
+        switch self {
+        case .bookmark: return "Bookmark"
+        case .highlight: return "Highlight"
+        case .note: return "Note"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .bookmark: return "bookmark.fill"
+        case .highlight: return "highlighter"
+        case .note: return "note.text"
+        }
+    }
+}
+
+private extension ReaderFont {
+    var design: Font.Design {
+        switch self {
+        case .rounded: return .rounded
+        case .serif, .classic: return .serif
+        case .monospaced: return .monospaced
+        }
+    }
+}
+
+private extension ReaderTheme {
+    var backgroundColor: Color {
+        switch self {
+        case .system: return Color(uiColor: .systemBackground)
+        case .paper: return Color(red: 0.98, green: 0.97, blue: 0.93)
+        case .sepia: return Color(red: 0.94, green: 0.88, blue: 0.75)
+        case .night: return Color(red: 0.07, green: 0.07, blue: 0.08)
+        }
+    }
+
+    var foregroundColor: Color {
+        switch self {
+        case .system: return .primary
+        case .paper: return Color(red: 0.16, green: 0.15, blue: 0.13)
+        case .sepia: return Color(red: 0.22, green: 0.16, blue: 0.09)
+        case .night: return Color(red: 0.88, green: 0.88, blue: 0.9)
+        }
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .paper, .sepia: return .light
+        case .night: return .dark
+        }
     }
 }

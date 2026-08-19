@@ -8,9 +8,44 @@ enum BookFormat: String, Codable, CaseIterable, Hashable {
     var label: String { rawValue.uppercased() }
 }
 
-enum ReadingMode: String, CaseIterable, Identifiable {
+enum ReadingMode: String, Codable, CaseIterable, Identifiable {
+    case book = "Book"
     case rsvp = "Single Word"
     case guided = "Guided"
+    case phrase = "Phrase"
+    var id: String { rawValue }
+
+    var isSpeedReading: Bool { self != .book }
+    var shortLabel: String {
+        switch self {
+        case .book: return "Book"
+        case .rsvp: return "Word"
+        case .guided: return "Guide"
+        case .phrase: return "Phrase"
+        }
+    }
+}
+
+enum BookStatus: String, Codable, CaseIterable, Identifiable {
+    case wantToRead = "Want to Read"
+    case reading = "Reading"
+    case finished = "Finished"
+    var id: String { rawValue }
+}
+
+enum ReaderTheme: String, CaseIterable, Identifiable {
+    case system = "System"
+    case paper = "Paper"
+    case sepia = "Sepia"
+    case night = "Night"
+    var id: String { rawValue }
+}
+
+enum ReaderFont: String, CaseIterable, Identifiable {
+    case rounded = "Rounded"
+    case serif = "Serif"
+    case classic = "Classic"
+    case monospaced = "Monospaced"
     var id: String { rawValue }
 }
 
@@ -28,6 +63,9 @@ struct BookRecord: Identifiable, Codable, Hashable {
     var readingSeconds: Double
     var textFileName: String
     var sourceFileName: String
+    var status: BookStatus? = nil
+    var collection: String? = nil
+    var completedAt: Date? = nil
 
     var progress: Double {
         guard totalWords > 0, lastReadAt != nil else { return 0 }
@@ -53,6 +91,12 @@ struct BookRecord: Identifiable, Codable, Hashable {
         guard lastReadAt != nil else { return "Not started" }
         return "\((currentWordIndex + 1).formatted()) / \(totalWords.formatted()) words"
     }
+
+    var effectiveStatus: BookStatus {
+        if completedAt != nil || progress >= 1 { return .finished }
+        if lastReadAt != nil { return .reading }
+        return status ?? .wantToRead
+    }
 }
 
 struct ParsedDocument {
@@ -60,12 +104,108 @@ struct ParsedDocument {
     var author: String?
     var text: String
     var pageCount: Int?
+    var chapters: [ParsedChapter]
+    var coverData: Data?
+
+    init(
+        title: String,
+        author: String?,
+        text: String,
+        pageCount: Int?,
+        chapters: [ParsedChapter] = [],
+        coverData: Data? = nil
+    ) {
+        self.title = title
+        self.author = author
+        self.text = text
+        self.pageCount = pageCount
+        self.chapters = chapters
+        self.coverData = coverData
+    }
 }
 
-struct ReadingToken: Equatable {
+struct ParsedChapter {
+    var title: String
+    var startWordIndex: Int
+}
+
+struct ReadingToken: Codable, Equatable {
     var text: String
     var isEmphasized: Bool
     var startsParagraph: Bool
+}
+
+struct DocumentChapter: Identifiable, Codable, Equatable {
+    var id: UUID
+    var title: String
+    var startWordIndex: Int
+}
+
+struct BookDocument: Codable, Equatable {
+    var tokens: [ReadingToken]
+    var chapters: [DocumentChapter]
+
+    static func build(text: String, parsedChapters: [ParsedChapter] = []) -> BookDocument {
+        let tokens = TextTools.readingTokens(from: text)
+        var chapters = parsedChapters.map {
+            DocumentChapter(id: UUID(), title: $0.title, startWordIndex: min(max(0, $0.startWordIndex), max(tokens.count - 1, 0)))
+        }
+
+        if chapters.isEmpty {
+            chapters = TextTools.inferredChapters(from: tokens)
+        }
+        if chapters.first?.startWordIndex != 0 {
+            chapters.insert(DocumentChapter(id: UUID(), title: "Beginning", startWordIndex: 0), at: 0)
+        }
+        return BookDocument(tokens: tokens, chapters: chapters)
+    }
+}
+
+enum AnnotationKind: String, Codable, CaseIterable {
+    case bookmark
+    case highlight
+    case note
+}
+
+struct ReadingAnnotation: Identifiable, Codable, Equatable {
+    var id: UUID
+    var bookID: UUID
+    var kind: AnnotationKind
+    var startWordIndex: Int
+    var endWordIndex: Int
+    var colorName: String
+    var note: String?
+    var excerpt: String
+    var createdAt: Date
+}
+
+struct ReadingSession: Identifiable, Codable, Equatable {
+    var id: UUID
+    var bookID: UUID
+    var startedAt: Date
+    var endedAt: Date
+    var wordsRead: Int
+    var readingSeconds: Double
+    var mode: ReadingMode
+
+    var averageWPM: Int {
+        guard readingSeconds > 1 else { return 0 }
+        return Int((Double(wordsRead) / readingSeconds * 60).rounded())
+    }
+}
+
+struct ComprehensionCheck: Identifiable, Codable, Equatable {
+    var id: UUID
+    var bookID: UUID
+    var wordIndex: Int
+    var rating: Int
+    var createdAt: Date
+}
+
+struct ReaderActivity: Codable {
+    var sessions: [ReadingSession] = []
+    var annotations: [ReadingAnnotation] = []
+    var comprehensionChecks: [ComprehensionCheck] = []
 }
 
 struct AggregateMetrics {

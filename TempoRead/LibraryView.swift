@@ -9,6 +9,11 @@ struct LibraryView: View {
     @State private var bookPendingDeletion: BookRecord?
     @State private var searchText = ""
     @State private var sortOrder: LibrarySort = .recent
+    @State private var shelf: LibraryShelf = .all
+    @State private var selectedCollection: String?
+    @State private var collectionBook: BookRecord?
+    @State private var collectionName = ""
+    @AppStorage("libraryLayout") private var libraryLayout = "list"
 
     private var allowedTypes: [UTType] {
         [UTType.pdf, UTType(filenameExtension: "epub") ?? .data, UTType(filenameExtension: "mobi") ?? .data]
@@ -16,7 +21,16 @@ struct LibraryView: View {
 
     private var visibleBooks: [BookRecord] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = query.isEmpty ? store.books : store.books.filter { book in
+        let shelfBooks = store.books.filter { book in
+            if let selectedCollection, book.collection != selectedCollection { return false }
+            switch shelf {
+            case .all: return true
+            case .wantToRead: return book.effectiveStatus == .wantToRead
+            case .reading: return book.effectiveStatus == .reading
+            case .finished: return book.effectiveStatus == .finished
+            }
+        }
+        let matches = query.isEmpty ? shelfBooks : shelfBooks.filter { book in
             book.title.localizedCaseInsensitiveContains(query)
                 || (book.author?.localizedCaseInsensitiveContains(query) ?? false)
                 || book.sourceFileName.localizedCaseInsensitiveContains(query)
@@ -45,17 +59,32 @@ struct LibraryView: View {
                         EmptyLibraryCard { showImporter = true }
                     } else {
                         aggregateStrip
+                        shelfPicker
+                        if let recent = store.books
+                            .filter({ $0.effectiveStatus == .reading })
+                            .sorted(by: { ($0.lastReadAt ?? .distantPast) > ($1.lastReadAt ?? .distantPast) })
+                            .first {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Continue Reading").font(.title3.bold())
+                                BookCard(book: recent) { selectedBook = recent }
+                            }
+                        }
                         if visibleBooks.isEmpty {
                             ContentUnavailableView.search(text: searchText)
                                 .padding(.top, 28)
                         } else {
-                            ForEach(visibleBooks) { book in
-                                BookCard(book: book) { selectedBook = book }
-                                    .contextMenu {
-                                        Button(role: .destructive) { bookPendingDeletion = book } label: {
-                                            Label("Delete", systemImage: "trash")
-                                        }
+                            if libraryLayout == "grid" {
+                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
+                                    ForEach(visibleBooks) { book in
+                                        BookGridCard(book: book) { selectedBook = book }
+                                            .contextMenu { bookMenu(book) }
                                     }
+                                }
+                            } else {
+                                ForEach(visibleBooks) { book in
+                                    BookCard(book: book) { selectedBook = book }
+                                        .contextMenu { bookMenu(book) }
+                                }
                             }
                         }
                     }
@@ -76,6 +105,9 @@ struct LibraryView: View {
                     } label: {
                         Image(systemName: "arrow.up.arrow.down")
                     }
+                    Button { libraryLayout = libraryLayout == "grid" ? "list" : "grid" } label: {
+                        Image(systemName: libraryLayout == "grid" ? "list.bullet" : "square.grid.2x2")
+                    }
                     Button { showImporter = true } label: { Image(systemName: "plus") }
                 }
             }
@@ -86,6 +118,9 @@ struct LibraryView: View {
                 }
             }
             .sheet(isPresented: $showStats) { StatsView() }
+            .sheet(item: $collectionBook) { book in
+                CollectionEditor(book: book, collectionName: $collectionName)
+            }
             .fullScreenCover(item: $selectedBook) { book in
                 ReaderView(bookID: book.id)
             }
@@ -143,6 +178,60 @@ struct LibraryView: View {
             MetricCard(title: "Words read", value: metrics.totalWords.formatted(), systemImage: "text.word.spacing")
         }
     }
+
+    private var shelfPicker: some View {
+        VStack(spacing: 10) {
+            Picker("Shelf", selection: $shelf) {
+                ForEach(LibraryShelf.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            if !store.collections.isEmpty {
+                Menu {
+                    Button("All Collections") { selectedCollection = nil }
+                    ForEach(store.collections, id: \.self) { collection in
+                        Button(collection) { selectedCollection = collection }
+                    }
+                } label: {
+                    Label(selectedCollection ?? "All Collections", systemImage: "rectangle.stack")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bookMenu(_ book: BookRecord) -> some View {
+        Menu("Status") {
+            ForEach(BookStatus.allCases) { status in
+                Button { store.setStatus(status, for: book.id) } label: {
+                    Label(status.rawValue, systemImage: book.effectiveStatus == status ? "checkmark" : "circle")
+                }
+            }
+        }
+        Menu("Collection") {
+            ForEach(store.collections, id: \.self) { collection in
+                Button(collection) { store.setCollection(collection, for: book.id) }
+            }
+            Button("New Collection…") {
+                collectionName = book.collection ?? ""
+                collectionBook = book
+            }
+            if book.collection != nil {
+                Button("Remove from Collection", role: .destructive) { store.setCollection(nil, for: book.id) }
+            }
+        }
+        Button(role: .destructive) { bookPendingDeletion = book } label: {
+            Label("Delete", systemImage: "trash")
+        }
+    }
+}
+
+private enum LibraryShelf: String, CaseIterable, Identifiable {
+    case all = "All"
+    case wantToRead = "Want"
+    case reading = "Reading"
+    case finished = "Finished"
+    var id: String { rawValue }
 }
 
 private enum LibrarySort: String, CaseIterable, Identifiable {
@@ -167,7 +256,46 @@ private enum LibrarySort: String, CaseIterable, Identifiable {
     }
 }
 
+private struct CollectionEditor: View {
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    let book: BookRecord
+    @Binding var collectionName: String
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Collection name", text: $collectionName)
+                if !store.collections.isEmpty {
+                    Section("Existing collections") {
+                        ForEach(store.collections, id: \.self) { collection in
+                            Button(collection) {
+                                store.setCollection(collection, for: book.id)
+                                dismiss()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Add to Collection")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        store.setCollection(collectionName, for: book.id)
+                        dismiss()
+                    }
+                    .disabled(collectionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .onDisappear { collectionName = "" }
+    }
+}
+
 private struct BookCard: View {
+    @EnvironmentObject private var store: LibraryStore
     let book: BookRecord
     let open: () -> Void
 
@@ -177,11 +305,18 @@ private struct BookCard: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(.tint.opacity(0.12))
-                    Image(systemName: icon)
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(.tint)
+                    if let cover = store.coverImage(for: book) {
+                        Image(uiImage: cover)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Image(systemName: icon)
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(.tint)
+                    }
                 }
                 .frame(width: 68, height: 88)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
 
                 VStack(alignment: .leading, spacing: 8) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -221,5 +356,35 @@ private struct BookCard: View {
         case .mobi: return "book.pages.fill"
         case .pdf: return "doc.richtext.fill"
         }
+    }
+}
+
+private struct BookGridCard: View {
+    @EnvironmentObject private var store: LibraryStore
+    let book: BookRecord
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14).fill(.tint.opacity(0.12))
+                    if let cover = store.coverImage(for: book) {
+                        Image(uiImage: cover).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "book.closed.fill").font(.system(size: 38)).foregroundStyle(.tint)
+                    }
+                }
+                .aspectRatio(0.68, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                Text(book.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
+                Text(book.author?.isEmpty == false ? book.author! : book.effectiveStatus.rawValue)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                ProgressView(value: book.progress)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
     }
 }
