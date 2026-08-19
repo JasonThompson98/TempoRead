@@ -50,13 +50,6 @@ enum ReaderFont: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum GuideHighlightStyle: String, CaseIterable, Identifiable {
-    case spotlight = "Spotlight"
-    case marker = "Marker"
-    case underline = "Underline"
-    var id: String { rawValue }
-}
-
 enum ReaderOrientationLock: String, CaseIterable, Identifiable {
     case system = "System"
     case portrait = "Portrait"

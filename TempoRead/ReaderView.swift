@@ -22,7 +22,6 @@ struct ReaderView: View {
     @AppStorage("bookFlow") private var bookFlow = "scroll"
     @AppStorage("readerBrightness") private var readerBrightness = 1.0
     @AppStorage("guideDimAmount") private var guideDimAmount = 0.55
-    @AppStorage("guideHighlightStyle") private var guideHighlightStyleName = GuideHighlightStyle.spotlight.rawValue
     @AppStorage("readerOrientationLock") private var orientationLockName = ReaderOrientationLock.system.rawValue
     @AppStorage("adaptivePacing") private var adaptivePacing = true
     @AppStorage("pacingPreset") private var pacingPresetName = PacingPreset.recommended.rawValue
@@ -46,9 +45,6 @@ struct ReaderView: View {
 
     private var theme: ReaderTheme { ReaderTheme(rawValue: themeName) ?? .system }
     private var readerFont: ReaderFont { ReaderFont(rawValue: fontName) ?? .fast }
-    private var guideHighlightStyle: GuideHighlightStyle {
-        GuideHighlightStyle(rawValue: guideHighlightStyleName) ?? .spotlight
-    }
     private var orientationLock: ReaderOrientationLock {
         ReaderOrientationLock(rawValue: orientationLockName) ?? .system
     }
@@ -95,7 +91,9 @@ struct ReaderView: View {
     @ViewBuilder
     private func reader(engine: ReaderEngine, book: BookRecord) -> some View {
         VStack(spacing: 0) {
-            topBar(engine: engine, book: book)
+            if engine.showControls {
+                topBar(engine: engine, book: book)
+            }
             Group {
                 if engine.mode == .book {
                     BookReaderPane(
@@ -141,12 +139,19 @@ struct ReaderView: View {
                         wordSpacing: readerWordSpacing,
                         justified: readerJustified,
                         fastPrefix: readerFastPrefix,
-                        dimAmount: guideDimAmount,
-                        highlightStyle: guideHighlightStyle
+                        dimAmount: guideDimAmount
                     )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                TapGesture(count: 2).onEnded {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        engine.showControls.toggle()
+                    }
+                }
+            )
             if engine.showControls {
                 bottomControls(engine: engine)
             }
@@ -411,10 +416,6 @@ struct ReaderView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section("Guide focus") {
-                    Picker("Highlight style", selection: $guideHighlightStyleName) {
-                        ForEach(GuideHighlightStyle.allCases) { style in Text(style.rawValue).tag(style.rawValue) }
-                    }
-                    .pickerStyle(.segmented)
                     VStack(alignment: .leading) {
                         LabeledContent("Dim non-focused words", value: "\(Int(guideDimAmount * 100))%")
                             .font(.caption)
@@ -546,7 +547,6 @@ struct ReaderView: View {
         readerBrightness = 1
         bookFlow = "scroll"
         guideDimAmount = 0.55
-        guideHighlightStyleName = GuideHighlightStyle.spotlight.rawValue
         orientationLockName = ReaderOrientationLock.system.rawValue
     }
 
@@ -793,9 +793,11 @@ private struct RSVPReaderPane: View {
                         .frame(maxWidth: geo.size.width - 36)
                 }
                 .frame(height: 180)
-                Text("Tap anywhere to \(engine.isPlaying ? "pause" : "read")")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                if engine.showControls {
+                    Text("Tap anywhere to \(engine.isPlaying ? "pause" : "read")")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -825,9 +827,11 @@ private struct PhraseReaderPane: View {
                 .multilineTextAlignment(.center)
                 .minimumScaleFactor(0.5)
                 .padding(.horizontal, 28)
-            Text("\(engine.playbackStep)-word phrases")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
+            if engine.showControls {
+                Text("\(engine.playbackStep)-word phrases")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -899,7 +903,7 @@ private struct BookReaderPane: View {
                 .tag(page)
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: .automatic))
+        .tabViewStyle(.page(indexDisplayMode: engine.showControls ? .automatic : .never))
     }
 
     private var pageRanges: [Range<Int>] {
@@ -968,7 +972,6 @@ private struct GuidedReaderPane: View {
     let justified: Bool
     let fastPrefix: Bool
     let dimAmount: Double
-    let highlightStyle: GuideHighlightStyle
 
     var body: some View {
         GeometryReader { geometry in
@@ -1003,17 +1006,19 @@ private struct GuidedReaderPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .id("\(engine.currentChapterRange.lowerBound)-\(page)")
 
-                HStack {
-                    Text(engine.currentChapter?.title ?? "Guided reading")
-                        .lineLimit(1)
-                    Spacer()
-                    Text("Chapter page \(page + 1) of \(max(pages.count, 1))")
-                        .monospacedDigit()
+                if engine.showControls {
+                    HStack {
+                        Text(engine.currentChapter?.title ?? "Guided reading")
+                            .lineLimit(1)
+                        Spacer()
+                        Text("Chapter page \(page + 1) of \(max(pages.count, 1))")
+                            .monospacedDigit()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, margin)
+                    .padding(.bottom, 8)
                 }
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .padding(.horizontal, margin)
-                .padding(.bottom, 8)
             }
             .contentShape(Rectangle())
             .onTapGesture { engine.togglePlayback() }
@@ -1054,27 +1059,9 @@ private struct GuidedReaderPane: View {
             fastPrefix: fastPrefix,
             characterSpacing: characterSpacing
         )
-            .foregroundStyle(isFocused ? Color.primary : Color.primary.opacity(1 - dimAmount))
+            .foregroundStyle(isFocused ? Color.black : Color.black.opacity(max(0.15, 1 - dimAmount)))
             .padding(.horizontal, 3)
             .padding(.vertical, 1)
-            .background(
-                guideBackground(isFocused: isFocused),
-                in: RoundedRectangle(cornerRadius: 4)
-            )
-            .overlay(alignment: .bottom) {
-                if isFocused, highlightStyle == .underline {
-                    Rectangle().fill(Color.accentColor).frame(height: 2)
-                }
-            }
-    }
-
-    private func guideBackground(isFocused: Bool) -> Color {
-        guard isFocused else { return .clear }
-        switch highlightStyle {
-        case .spotlight: return Color.accentColor.opacity(0.22)
-        case .marker: return Color.yellow.opacity(0.38)
-        case .underline: return .clear
-        }
     }
 }
 
