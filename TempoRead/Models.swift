@@ -122,13 +122,48 @@ struct BookRecord: Identifiable, Codable, Hashable {
     var totalWords: Int
     var sourcePageCount: Int?
     var currentWordIndex: Int
-    var totalWordsTraversed: Int
-    var readingSeconds: Double
     var textFileName: String
     var sourceFileName: String
-    var status: BookStatus? = nil
+    var status: BookStatus
     var collection: String? = nil
     var completedAt: Date? = nil
+
+    // Used only while migrating files written before sessions became the
+    // canonical source for reading metrics. These values are never encoded.
+    var legacyWordsRead: Int = 0
+    var legacyReadingSeconds: Double = 0
+
+    init(
+        id: UUID,
+        title: String,
+        author: String?,
+        format: BookFormat,
+        importedAt: Date,
+        lastReadAt: Date?,
+        totalWords: Int,
+        sourcePageCount: Int?,
+        currentWordIndex: Int,
+        textFileName: String,
+        sourceFileName: String,
+        status: BookStatus = .wantToRead,
+        collection: String? = nil,
+        completedAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.author = author
+        self.format = format
+        self.importedAt = importedAt
+        self.lastReadAt = lastReadAt
+        self.totalWords = totalWords
+        self.sourcePageCount = sourcePageCount
+        self.currentWordIndex = currentWordIndex
+        self.textFileName = textFileName
+        self.sourceFileName = sourceFileName
+        self.status = status
+        self.collection = collection
+        self.completedAt = completedAt
+    }
 
     var progress: Double {
         guard totalWords > 0, lastReadAt != nil else { return 0 }
@@ -143,11 +178,6 @@ struct BookRecord: Identifiable, Codable, Hashable {
 
     var pagesRead: Double { progress * Double(pageCount) }
 
-    var averageWPM: Int {
-        guard readingSeconds > 1 else { return 0 }
-        return Int((Double(totalWordsTraversed) / readingSeconds * 60.0).rounded())
-    }
-
     var remainingWords: Int { max(0, totalWords - currentWordIndex) }
 
     var positionLabel: String {
@@ -155,10 +185,57 @@ struct BookRecord: Identifiable, Codable, Hashable {
         return "\((currentWordIndex + 1).formatted()) / \(totalWords.formatted()) words"
     }
 
-    var effectiveStatus: BookStatus {
-        if completedAt != nil || progress >= 1 { return .finished }
-        if lastReadAt != nil { return .reading }
-        return status ?? .wantToRead
+    private enum CodingKeys: String, CodingKey {
+        case id, title, author, format, importedAt, lastReadAt, totalWords, sourcePageCount
+        case currentWordIndex, textFileName, sourceFileName, status, collection, completedAt
+        case totalWordsTraversed, readingSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        title = try values.decode(String.self, forKey: .title)
+        author = try values.decodeIfPresent(String.self, forKey: .author)
+        format = try values.decode(BookFormat.self, forKey: .format)
+        importedAt = try values.decode(Date.self, forKey: .importedAt)
+        lastReadAt = try values.decodeIfPresent(Date.self, forKey: .lastReadAt)
+        totalWords = try values.decode(Int.self, forKey: .totalWords)
+        sourcePageCount = try values.decodeIfPresent(Int.self, forKey: .sourcePageCount)
+        currentWordIndex = try values.decode(Int.self, forKey: .currentWordIndex)
+        textFileName = try values.decode(String.self, forKey: .textFileName)
+        sourceFileName = try values.decode(String.self, forKey: .sourceFileName)
+        collection = try values.decodeIfPresent(String.self, forKey: .collection)
+        completedAt = try values.decodeIfPresent(Date.self, forKey: .completedAt)
+        legacyWordsRead = try values.decodeIfPresent(Int.self, forKey: .totalWordsTraversed) ?? 0
+        legacyReadingSeconds = try values.decodeIfPresent(Double.self, forKey: .readingSeconds) ?? 0
+
+        if let savedStatus = try values.decodeIfPresent(BookStatus.self, forKey: .status) {
+            status = savedStatus
+        } else if completedAt != nil || (totalWords > 0 && currentWordIndex >= totalWords - 1 && lastReadAt != nil) {
+            status = .finished
+        } else if lastReadAt != nil {
+            status = .reading
+        } else {
+            status = .wantToRead
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(title, forKey: .title)
+        try values.encodeIfPresent(author, forKey: .author)
+        try values.encode(format, forKey: .format)
+        try values.encode(importedAt, forKey: .importedAt)
+        try values.encodeIfPresent(lastReadAt, forKey: .lastReadAt)
+        try values.encode(totalWords, forKey: .totalWords)
+        try values.encodeIfPresent(sourcePageCount, forKey: .sourcePageCount)
+        try values.encode(currentWordIndex, forKey: .currentWordIndex)
+        try values.encode(textFileName, forKey: .textFileName)
+        try values.encode(sourceFileName, forKey: .sourceFileName)
+        try values.encode(status, forKey: .status)
+        try values.encodeIfPresent(collection, forKey: .collection)
+        try values.encodeIfPresent(completedAt, forKey: .completedAt)
     }
 }
 
@@ -170,6 +247,7 @@ struct ParsedDocument {
     var chapters: [ParsedChapter]
     var coverData: Data?
     var images: [ParsedImage]
+    var tokens: [ReadingToken]
 
     init(
         title: String,
@@ -178,7 +256,8 @@ struct ParsedDocument {
         pageCount: Int?,
         chapters: [ParsedChapter] = [],
         coverData: Data? = nil,
-        images: [ParsedImage] = []
+        images: [ParsedImage] = [],
+        tokens: [ReadingToken]
     ) {
         self.title = title
         self.author = author
@@ -187,6 +266,7 @@ struct ParsedDocument {
         self.chapters = chapters
         self.coverData = coverData
         self.images = images
+        self.tokens = tokens
     }
 }
 
@@ -261,7 +341,14 @@ struct BookDocument: Codable, Equatable {
         parsedChapters: [ParsedChapter] = [],
         images: [DocumentImage] = []
     ) -> BookDocument {
-        let tokens = TextTools.readingTokens(from: text)
+        build(tokens: TextTools.readingTokens(from: text), parsedChapters: parsedChapters, images: images)
+    }
+
+    static func build(
+        tokens: [ReadingToken],
+        parsedChapters: [ParsedChapter] = [],
+        images: [DocumentImage] = []
+    ) -> BookDocument {
         var chapters = parsedChapters.map {
             DocumentChapter(id: UUID(), title: $0.title, startWordIndex: min(max(0, $0.startWordIndex), max(tokens.count - 1, 0)))
         }
@@ -302,6 +389,16 @@ struct ReadingSession: Identifiable, Codable, Equatable {
     var wordsRead: Int
     var readingSeconds: Double
     var mode: ReadingMode
+
+    var averageWPM: Int {
+        guard readingSeconds > 1 else { return 0 }
+        return Int((Double(wordsRead) / readingSeconds * 60).rounded())
+    }
+}
+
+struct BookMetrics: Equatable {
+    var wordsRead: Int
+    var readingSeconds: Double
 
     var averageWPM: Int {
         guard readingSeconds > 1 else { return 0 }

@@ -22,22 +22,26 @@ struct RichHTMLContent {
 
     var text: String
     var images: [ImageReference]
+    var tokens: [ReadingToken]
 }
 
 struct PDFImporter {
     static func parse(url: URL) throws -> ParsedDocument {
         guard let document = PDFDocument(url: url) else { throw ReaderError.unreadablePDF }
         var chunks: [String] = []
+        var tokens: [ReadingToken] = []
         var chapters: [ParsedChapter] = []
         var wordOffset = 0
         for pageIndex in 0..<document.pageCount {
             guard let pageText = document.page(at: pageIndex)?.string, !pageText.isEmpty else { continue }
             chapters.append(ParsedChapter(title: "Page \(pageIndex + 1)", startWordIndex: wordOffset))
             chunks.append(pageText)
-            wordOffset += TextTools.words(from: pageText).count
+            let pageTokens = TextTools.readingTokens(from: pageText)
+            tokens.append(contentsOf: pageTokens)
+            wordOffset += pageTokens.count
         }
         let text = chunks.joined(separator: "\n\n")
-        guard !TextTools.words(from: text).isEmpty else { throw ReaderError.unreadablePDF }
+        guard !tokens.isEmpty else { throw ReaderError.unreadablePDF }
         let title = document.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String
         let author = document.documentAttributes?[PDFDocumentAttribute.authorAttribute] as? String
         let coverData = document.page(at: 0)?
@@ -49,7 +53,8 @@ struct PDFImporter {
             text: text,
             pageCount: document.pageCount,
             chapters: chapters,
-            coverData: coverData
+            coverData: coverData,
+            tokens: tokens
         )
     }
 }
@@ -70,6 +75,7 @@ struct EPUBImporter {
         let basePath = (opfPath as NSString).deletingLastPathComponent
 
         var chunks: [String] = []
+        var tokens: [ReadingToken] = []
         var chapters: [ParsedChapter] = []
         var images: [ParsedImage] = []
         var wordOffset = 0
@@ -97,6 +103,7 @@ struct EPUBImporter {
                         ?? "Chapter \(chapters.count + 1)"
                     chapters.append(ParsedChapter(title: title, startWordIndex: wordOffset))
                     chunks.append(text)
+                    tokens.append(contentsOf: richContent.tokens)
                 }
                 let chapterBasePath = (path as NSString).deletingLastPathComponent
                 for reference in richContent.images {
@@ -115,12 +122,12 @@ struct EPUBImporter {
                         ))
                     }
                 }
-                wordOffset += TextTools.words(from: text).count
+                wordOffset += richContent.tokens.count
             }
         }
 
         let text = chunks.joined(separator: "\n\n")
-        guard !TextTools.words(from: text).isEmpty else { throw ReaderError.emptyDocument }
+        guard !tokens.isEmpty else { throw ReaderError.emptyDocument }
         let declaredCoverPath = package.coverHref.map { join(basePath: basePath, relative: $0) }
         let coverPath = declaredCoverPath ?? archive.map(\.path).first { path in
             let lower = path.lowercased()
@@ -140,7 +147,8 @@ struct EPUBImporter {
             pageCount: nil,
             chapters: chapters,
             coverData: coverData,
-            images: images
+            images: images,
+            tokens: tokens
         )
     }
 
@@ -312,12 +320,14 @@ struct MOBIImporter {
         }
 
         let cleaned = TextTools.htmlToText(text)
-        guard !TextTools.words(from: cleaned).isEmpty else { throw ReaderError.emptyDocument }
+        let tokens = TextTools.readingTokens(from: cleaned)
+        guard !tokens.isEmpty else { throw ReaderError.emptyDocument }
         return ParsedDocument(
             title: url.deletingPathExtension().lastPathComponent,
             author: nil,
             text: cleaned,
-            pageCount: nil
+            pageCount: nil,
+            tokens: tokens
         )
     }
 
@@ -391,7 +401,8 @@ struct TextTools {
 
     static func htmlToRichText(_ html: String) -> RichHTMLContent {
         guard let regex = try? NSRegularExpression(pattern: #"(?is)<(?:img|image)\b[^>]*>"#) else {
-            return RichHTMLContent(text: htmlToText(html), images: [])
+            let text = htmlToText(html)
+            return RichHTMLContent(text: text, images: [], tokens: readingTokens(from: text))
         }
         let nsHTML = html as NSString
         let matches = regex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
@@ -415,22 +426,35 @@ struct TextTools {
         var markedHTML = html
         for descriptor in descriptors.reversed() {
             guard let range = Range(descriptor.range, in: markedHTML) else { continue }
-            markedHTML.replaceSubrange(range, with: descriptor.marker)
+            markedHTML.replaceSubrange(range, with: " \(descriptor.marker) ")
         }
 
         var text = htmlToText(markedHTML)
+        let markedTokens = readingTokens(from: text)
+        let descriptorsByMarker = Dictionary(uniqueKeysWithValues: descriptors.map { ($0.marker, $0) })
         var references: [RichHTMLContent.ImageReference] = []
-        for descriptor in descriptors {
+        var contentTokens: [ReadingToken] = []
+        var startsParagraphAfterImage = false
+        for var token in markedTokens {
+            if let descriptor = descriptorsByMarker[token.text] {
+                references.append(RichHTMLContent.ImageReference(
+                    source: descriptor.source,
+                    altText: descriptor.altText,
+                    anchorWordIndex: contentTokens.count
+                ))
+                startsParagraphAfterImage = true
+            } else {
+                if startsParagraphAfterImage { token.startsParagraph = true }
+                startsParagraphAfterImage = false
+                contentTokens.append(token)
+            }
+        }
+        for descriptor in descriptors.reversed() {
             guard let markerRange = text.range(of: descriptor.marker) else { continue }
-            let prefix = String(text[..<markerRange.lowerBound])
-            references.append(RichHTMLContent.ImageReference(
-                source: descriptor.source,
-                altText: descriptor.altText,
-                anchorWordIndex: words(from: prefix).count
-            ))
             text.replaceSubrange(markerRange, with: "\n\n")
         }
-        return RichHTMLContent(text: normalize(text), images: references)
+        let normalized = normalize(text)
+        return RichHTMLContent(text: normalized, images: references, tokens: contentTokens)
     }
 
     static func htmlToText(_ html: String) -> String {
