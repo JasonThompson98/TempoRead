@@ -1,6 +1,8 @@
 import SwiftUI
 import Combine
 import UIKit
+import AVFoundation
+import MediaPlayer
 
 struct ReaderView: View {
     @EnvironmentObject private var store: LibraryStore
@@ -157,6 +159,13 @@ struct ReaderView: View {
             }
         }
         .environmentObject(engine)
+        .background {
+            HardwareVolumeWPMControl { delta in
+                guard scenePhase == .active else { return }
+                changeWPM(engine, by: delta)
+            }
+            .frame(width: 1, height: 1)
+        }
         .sheet(isPresented: $showSpeed) { speedSheet(engine: engine) }
         .sheet(isPresented: $showInfo) { bookInfo(book: book, engine: engine) }
         .sheet(isPresented: $showNavigation) { ReaderNavigationSheet(engine: engine) }
@@ -231,9 +240,10 @@ struct ReaderView: View {
     private func bottomControls(engine: ReaderEngine) -> some View {
         VStack(spacing: 13) {
             HStack(spacing: 12) {
-                Text("\(engine.chapterProgressPercent)%")
+                Text("\(engine.chapterProgressPercent)% • \(engine.chapterTimeRemainingLabel)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
                 Slider(value: Binding(
                     get: { engine.chapterProgress },
                     set: { engine.seekWithinCurrentChapter(to: $0) }
@@ -379,19 +389,46 @@ struct ReaderView: View {
                     }
                 }
                 Section("Typography") {
+                    TypographyPreview(
+                        fontSize: engine.mode == .rsvp || engine.mode == .phrase
+                            ? min(38, max(16, rsvpFontSize * 0.55))
+                            : guidedFontSize,
+                        font: readerFont,
+                        boldText: readerBoldText,
+                        fastPrefix: readerFastPrefix,
+                        characterSpacing: readerCharacterSpacing,
+                        wordSpacing: readerWordSpacing,
+                        lineSpacing: readerLineSpacing,
+                        justified: readerJustified
+                    )
                     Picker("Font", selection: $fontName) {
                         ForEach(ReaderFont.allCases) { font in Text(font.rawValue).tag(font.rawValue) }
                     }
                     Toggle("Bold text", isOn: $readerBoldText)
                     Toggle("Bold first 2 letters", isOn: $readerFastPrefix)
                     LabeledContent("Text size") {
-                        HStack {
-                            Button { changeTextSize(for: engine.mode, by: -1) } label: { Image(systemName: "minus") }
+                        HStack(spacing: 10) {
+                            Button { changeTextSize(for: engine.mode, by: -1) } label: {
+                                Image(systemName: "minus").frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Decrease text size")
                             Text("\(Int(engine.mode == .rsvp || engine.mode == .phrase ? rsvpFontSize : guidedFontSize))")
+                                .frame(minWidth: 28)
                                 .monospacedDigit()
-                            Button { changeTextSize(for: engine.mode, by: 1) } label: { Image(systemName: "plus") }
+                            Button { changeTextSize(for: engine.mode, by: 1) } label: {
+                                Image(systemName: "plus").frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Increase text size")
                         }
                     }
+                    Slider(
+                        value: engine.mode == .rsvp || engine.mode == .phrase ? $rsvpFontSize : $guidedFontSize,
+                        in: engine.mode == .rsvp || engine.mode == .phrase ? 24...84 : 10...38,
+                        step: 1
+                    )
+                    .accessibilityLabel("Text size")
                     VStack(alignment: .leading) {
                         Text("Margins").font(.caption).foregroundStyle(.secondary)
                         Slider(value: $readerMargin, in: 8...42, step: 1)
@@ -678,6 +715,165 @@ private final class EngineHolder: ObservableObject {
     }
 }
 
+private struct TypographyPreview: View {
+    let fontSize: Double
+    let font: ReaderFont
+    let boldText: Bool
+    let fastPrefix: Bool
+    let characterSpacing: Double
+    let wordSpacing: Double
+    let lineSpacing: Double
+    let justified: Bool
+
+    private let paragraphs: [[ReadingToken]] = [
+        [
+            ReadingToken(text: "Readable", isEmphasized: false, isItalic: false, startsParagraph: true),
+            ReadingToken(text: "bold", isEmphasized: true, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "and", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "italic", isEmphasized: false, isItalic: true, startsParagraph: false),
+            ReadingToken(text: "text", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: ":", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "at", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "your", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "pace.", isEmphasized: false, isItalic: false, startsParagraph: false)
+        ],
+        [
+            ReadingToken(text: "Spacing", isEmphasized: false, isItalic: false, startsParagraph: true),
+            ReadingToken(text: "updates", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "live", isEmphasized: true, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "as", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "you", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "adjust", isEmphasized: false, isItalic: false, startsParagraph: false),
+            ReadingToken(text: "it.", isEmphasized: false, isItalic: false, startsParagraph: false)
+        ]
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: lineSpacing * 1.5) {
+            ForEach(paragraphs.indices, id: \.self) { paragraphIndex in
+                WordWrapLayout(
+                    horizontalSpacing: fontSize * 0.24 + wordSpacing,
+                    verticalSpacing: lineSpacing,
+                    justified: justified
+                ) {
+                    ForEach(paragraphs[paragraphIndex].indices, id: \.self) { tokenIndex in
+                        let token = paragraphs[paragraphIndex][tokenIndex]
+                        ReaderWordText(
+                            token: token,
+                            fontSize: fontSize,
+                            font: font,
+                            boldText: boldText,
+                            fastPrefix: fastPrefix,
+                            characterSpacing: characterSpacing
+                        )
+                        .foregroundStyle(.black)
+                        .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.08))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Live typography preview")
+    }
+}
+
+private struct HardwareVolumeWPMControl: UIViewControllerRepresentable {
+    let onChange: (Int) -> Void
+
+    func makeUIViewController(context: Context) -> HardwareVolumeObserverController {
+        HardwareVolumeObserverController(onChange: onChange)
+    }
+
+    func updateUIViewController(_ controller: HardwareVolumeObserverController, context: Context) {
+        controller.onChange = onChange
+    }
+
+    static func dismantleUIViewController(_ controller: HardwareVolumeObserverController, coordinator: ()) {
+        controller.stopObserving()
+    }
+}
+
+private final class HardwareVolumeObserverController: UIViewController {
+    var onChange: (Int) -> Void
+
+    private let audioSession = AVAudioSession.sharedInstance()
+    private let volumeView = MPVolumeView(frame: .zero)
+    private var observation: NSKeyValueObservation?
+    private var originalVolume: Float?
+    private var isRecentring = false
+
+    init(onChange: @escaping (Int) -> Void) {
+        self.onChange = onChange
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.isUserInteractionEnabled = false
+        volumeView.showsRouteButton = false
+        volumeView.showsVolumeSlider = true
+        volumeView.alpha = 0.01
+        volumeView.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        view.addSubview(volumeView)
+        startObserving()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        recentreVolume()
+    }
+
+    private func startObserving() {
+        guard observation == nil else { return }
+        try? audioSession.setActive(true)
+        originalVolume = audioSession.outputVolume
+        observation = audioSession.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
+            guard let self,
+                  let oldValue = change.oldValue,
+                  let newValue = change.newValue,
+                  abs(newValue - oldValue) > 0.001 else { return }
+            DispatchQueue.main.async {
+                guard !self.isRecentring else { return }
+                self.onChange(newValue > oldValue ? 10 : -10)
+                self.recentreVolume()
+            }
+        }
+        DispatchQueue.main.async { [weak self] in self?.recentreVolume() }
+    }
+
+    private func recentreVolume() {
+        guard let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first else { return }
+        isRecentring = true
+        slider.setValue(0.5, animated: false)
+        slider.sendActions(for: .valueChanged)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.isRecentring = false
+        }
+    }
+
+    func stopObserving() {
+        observation?.invalidate()
+        observation = nil
+        if let originalVolume,
+           let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
+            slider.setValue(originalVolume, animated: false)
+            slider.sendActions(for: .valueChanged)
+        }
+        try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    deinit { observation?.invalidate() }
+}
+
 private struct ReaderWordText: View {
     let token: ReadingToken
     let fontSize: Double
@@ -725,7 +921,7 @@ private enum ReaderTextStyler {
         fastPrefix: Bool
     ) -> AttributedString {
         var result = AttributedString(token.text)
-        let baseWeight: Font.Weight = boldText || token.isEmphasized ? .semibold : .regular
+        let baseWeight: Font.Weight = token.isEmphasized ? .bold : (boldText ? .semibold : .regular)
         var baseFont = font.swiftUIFont(size: fontSize, weight: baseWeight)
         if token.italicized { baseFont = baseFont.italic() }
         result.font = baseFont
@@ -748,7 +944,7 @@ private enum ReaderTextStyler {
     ) -> AttributedString {
         var result = AttributedString()
         for (index, token) in tokens.enumerated() {
-            if index > 0 { result.append(AttributedString(" ")) }
+            if index > 0, !token.attachesToPrevious { result.append(AttributedString(" ")) }
             result.append(word(
                 token,
                 fontSize: fontSize,
@@ -868,7 +1064,7 @@ private struct BookReaderPane: View {
     private func scrollingReader(annotations: [ReadingAnnotation]) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
+                LazyVStack(alignment: .leading, spacing: lineSpacing * 1.5) {
                     ForEach(engine.contentBlocks(in: 0..<engine.tokens.count)) { block in
                         contentBlock(block, annotations: annotations, imageMaxHeight: 320)
                     }
@@ -892,7 +1088,7 @@ private struct BookReaderPane: View {
         )) {
             ForEach(pages.indices, id: \.self) { page in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
+                    LazyVStack(alignment: .leading, spacing: lineSpacing * 1.5) {
                         ForEach(engine.contentBlocks(in: pages[page])) { block in
                             contentBlock(block, annotations: annotations, imageMaxHeight: 300)
                         }
@@ -946,11 +1142,11 @@ private struct BookReaderPane: View {
             characterSpacing: characterSpacing
         )
             .foregroundStyle(foreground)
-            .padding(.horizontal, 2)
             .padding(.vertical, 1)
             .background(annotationColor(at: index, annotations: annotations))
             .onTapGesture { engine.navigate(to: index) }
             .onLongPressGesture { annotationIndex = index }
+            .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
     }
 
     private func annotationColor(at index: Int, annotations: [ReadingAnnotation]) -> Color {
@@ -991,7 +1187,7 @@ private struct GuidedReaderPane: View {
             let page = pageIndex(containing: engine.currentIndex, in: pages)
 
             VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: lineSpacing * 1.8) {
+                VStack(alignment: .leading, spacing: lineSpacing * 1.5) {
                     if pages.indices.contains(page) {
                         ForEach(engine.contentBlocks(in: pages[page])) { block in
                             guidedContentBlock(
@@ -1022,6 +1218,16 @@ private struct GuidedReaderPane: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { engine.togglePlayback() }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 36).onEnded { value in
+                    let horizontal = value.translation.width
+                    let vertical = value.translation.height
+                    guard abs(horizontal) > abs(vertical) * 1.25 else { return }
+                    let targetPage = horizontal > 0 ? page - 1 : page + 1
+                    guard pages.indices.contains(targetPage) else { return }
+                    engine.navigate(to: pages[targetPage].lowerBound)
+                }
+            )
         }
     }
 
@@ -1060,8 +1266,8 @@ private struct GuidedReaderPane: View {
             characterSpacing: characterSpacing
         )
             .foregroundStyle(isFocused ? Color.black : Color.black.opacity(max(0.15, 1 - dimAmount)))
-            .padding(.horizontal, 3)
             .padding(.vertical, 1)
+            .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
     }
 }
 
@@ -1149,7 +1355,7 @@ private final class GuidedPaginationCache: ObservableObject {
         fastPrefix: Bool
     ) -> [Range<Int>] {
         let regularFont = font.uiFont(size: fontSize, weight: boldText ? .semibold : .regular)
-        let emphasizedFont = font.uiFont(size: fontSize, weight: .semibold)
+        let emphasizedFont = font.uiFont(size: fontSize, weight: .bold)
         let availableWidth = max(120, size.width - margin * 2)
         let lineHeight = max(regularFont.lineHeight + lineSpacing + 2, 14)
         let maxLines = max(2, Int(max(60, size.height - 70) / lineHeight))
@@ -1217,7 +1423,10 @@ private final class GuidedPaginationCache: ObservableObject {
                 line += 1
                 lineWidth = 0
             }
-            if lineWidth > 0, lineWidth + spaceWidth + wordWidth > availableWidth {
+            let leadingSpace = token.attachesToPrevious ? 0 : spaceWidth
+            if lineWidth > 0,
+               lineWidth + leadingSpace + wordWidth > availableWidth,
+               !token.attachesToPrevious {
                 line += 1
                 lineWidth = 0
             }
@@ -1227,7 +1436,7 @@ private final class GuidedPaginationCache: ObservableObject {
                 line = 1
                 lineWidth = 0
             }
-            lineWidth += (lineWidth > 0 ? spaceWidth : 0) + wordWidth
+            lineWidth += (lineWidth > 0 ? leadingSpace : 0) + wordWidth
         }
 
         pages.append(pageStart..<chapter.upperBound)
@@ -1269,6 +1478,10 @@ private struct InlineDocumentImageView: View {
     }
 }
 
+private struct AttachesToPreviousLayoutKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
 private struct WordWrapLayout: Layout {
     let horizontalSpacing: CGFloat
     let verticalSpacing: CGFloat
@@ -1277,6 +1490,7 @@ private struct WordWrapLayout: Layout {
     private struct Line {
         var indices: [Int]
         var sizes: [CGSize]
+        var spacingsBefore: [CGFloat]
         var naturalWidth: CGFloat
         var height: CGFloat
     }
@@ -1307,20 +1521,22 @@ private struct WordWrapLayout: Layout {
 
     private func layout(subviews: Subviews, width: CGFloat) -> (size: CGSize, positions: [CGPoint]) {
         var lines: [Line] = []
-        var current = Line(indices: [], sizes: [], naturalWidth: 0, height: 0)
+        var current = Line(indices: [], sizes: [], spacingsBefore: [], naturalWidth: 0, height: 0)
         for (index, subview) in subviews.enumerated() {
             let size = subview.sizeThatFits(.unspecified)
-            let proposedWidth = current.naturalWidth
-                + (current.indices.isEmpty ? 0 : horizontalSpacing)
-                + size.width
-            if !current.indices.isEmpty, proposedWidth > width {
+            let attachesToPrevious = subview[AttachesToPreviousLayoutKey.self]
+            var spacingBefore = current.indices.isEmpty || attachesToPrevious ? 0 : horizontalSpacing
+            let proposedWidth = current.naturalWidth + spacingBefore + size.width
+            if !current.indices.isEmpty, proposedWidth > width, !attachesToPrevious {
                 lines.append(current)
-                current = Line(indices: [], sizes: [], naturalWidth: 0, height: 0)
+                current = Line(indices: [], sizes: [], spacingsBefore: [], naturalWidth: 0, height: 0)
+                spacingBefore = 0
             }
-            current.naturalWidth += (current.indices.isEmpty ? 0 : horizontalSpacing) + size.width
+            current.naturalWidth += spacingBefore + size.width
             current.height = max(current.height, size.height)
             current.indices.append(index)
             current.sizes.append(size)
+            current.spacingsBefore.append(spacingBefore)
         }
         if !current.indices.isEmpty { lines.append(current) }
 
@@ -1330,16 +1546,19 @@ private struct WordWrapLayout: Layout {
         for (lineIndex, line) in lines.enumerated() {
             let canJustify = justified
                 && lineIndex < lines.count - 1
-                && line.indices.count > 1
                 && width.isFinite
-            let spacing = canJustify
-                ? horizontalSpacing + max(0, width - line.naturalWidth) / CGFloat(line.indices.count - 1)
-                : horizontalSpacing
+            let expandableGaps = line.spacingsBefore.dropFirst().filter { $0 > 0 }.count
+            let justificationExtra = canJustify && expandableGaps > 0
+                ? max(0, width - line.naturalWidth) / CGFloat(expandableGaps)
+                : 0
             var x: CGFloat = 0
             for offset in line.indices.indices {
+                if offset > 0 {
+                    let baseSpacing = line.spacingsBefore[offset]
+                    x += baseSpacing + (baseSpacing > 0 ? justificationExtra : 0)
+                }
                 positions[line.indices[offset]] = CGPoint(x: x, y: y)
                 x += line.sizes[offset].width
-                if offset < line.indices.count - 1 { x += spacing }
             }
             usedWidth = max(usedWidth, x)
             y += line.height
@@ -1552,9 +1771,10 @@ private extension ReaderFont {
 
     func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
         if self == .fast {
-            let name = weight.rawValue >= UIFont.Weight.semibold.rawValue
-                ? "AvenirNext-DemiBold"
-                : "AvenirNext-Medium"
+            let name: String
+            if weight.rawValue >= UIFont.Weight.bold.rawValue { name = "AvenirNext-Bold" }
+            else if weight.rawValue >= UIFont.Weight.semibold.rawValue { name = "AvenirNext-DemiBold" }
+            else { name = "AvenirNext-Medium" }
             return UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
         }
         if self == .monospaced {

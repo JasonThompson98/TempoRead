@@ -208,6 +208,20 @@ struct ReadingToken: Codable, Equatable {
     var startsParagraph: Bool
 
     var italicized: Bool { isItalic ?? false }
+    var attachesToPrevious: Bool { Self.isTrailingPunctuation(text) }
+
+    static func isTrailingPunctuation(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        let punctuation = CharacterSet(charactersIn: ",.;:!?\u{2026}%)]}\u{00BB}\u{201D}\u{2019}")
+        return value.unicodeScalars.allSatisfy(punctuation.contains)
+    }
+
+    static func joinedText<S: Sequence>(_ tokens: S) -> String where S.Element == ReadingToken {
+        tokens.reduce(into: "") { result, token in
+            if !result.isEmpty, !token.attachesToPrevious { result.append(" ") }
+            result.append(contentsOf: token.text)
+        }
+    }
 }
 
 struct DocumentChapter: Identifiable, Codable, Equatable {

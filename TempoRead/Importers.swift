@@ -464,6 +464,11 @@ struct TextTools {
 
         func flush() {
             guard !buffer.isEmpty else { return }
+            if ReadingToken.isTrailingPunctuation(buffer), !tokens.isEmpty, !startsParagraph {
+                tokens[tokens.count - 1].text.append(contentsOf: buffer)
+                buffer = ""
+                return
+            }
             tokens.append(ReadingToken(
                 text: buffer,
                 isEmphasized: emphasisDepth > 0,
@@ -510,7 +515,7 @@ struct TextTools {
             let end = offset + 1 < starts.count ? starts[offset + 1] : tokens.count
             let paragraph = tokens[start..<end]
             guard paragraph.count <= 14, paragraph.contains(where: \.isEmphasized) else { continue }
-            let title = paragraph.map(\.text).joined(separator: " ")
+            let title = ReadingToken.joinedText(paragraph)
             guard title.count <= 120 else { continue }
             chapters.append(DocumentChapter(id: UUID(), title: title, startWordIndex: start))
         }

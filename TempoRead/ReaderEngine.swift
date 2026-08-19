@@ -75,7 +75,7 @@ final class ReaderEngine: ObservableObject {
     var currentDisplayText: String {
         let end = min(tokens.count, currentIndex + playbackStep)
         guard currentIndex < end else { return "" }
-        return tokens[currentIndex..<end].map(\.text).joined(separator: " ")
+        return ReadingToken.joinedText(tokens[currentIndex..<end])
     }
     var progress: Double { tokens.isEmpty ? 0 : min(1, Double(currentIndex + 1) / Double(tokens.count)) }
     var currentChapterRange: Range<Int> {
@@ -92,6 +92,15 @@ final class ReaderEngine: ObservableObject {
         return min(1, Double(currentIndex - range.lowerBound + 1) / Double(range.count))
     }
     var chapterProgressPercent: Int { Int((chapterProgress * 100).rounded()) }
+    var chapterTimeRemainingLabel: String {
+        let range = currentChapterRange
+        guard !range.isEmpty, wpm > 0 else { return "0 min left" }
+        let unreadWords = max(0, range.upperBound - max(range.lowerBound, currentIndex + 1))
+        guard unreadWords > 0 else { return "0 min left" }
+        let seconds = Int(ceil(Double(unreadWords) / Double(wpm) * 60))
+        if seconds < 60 { return "<1 min left" }
+        return "\(Int(ceil(Double(seconds) / 60))) min left"
+    }
     var remainingWords: Int { max(0, tokens.count - currentIndex - 1) }
     var estimatedMinutesRemaining: Int {
         guard wpm > 0 else { return 0 }
@@ -253,7 +262,7 @@ final class ReaderEngine: ObservableObject {
     func excerpt(for range: ClosedRange<Int>, limit: Int = 30) -> String {
         let lower = min(max(0, range.lowerBound), max(tokens.count - 1, 0))
         let upper = min(max(lower, range.upperBound), max(tokens.count - 1, 0))
-        return tokens[lower...min(upper, lower + limit - 1)].map(\.text).joined(separator: " ")
+        return ReadingToken.joinedText(tokens[lower...min(upper, lower + limit - 1)])
     }
 
     func contentBlocks(in requestedRange: Range<Int>) -> [ReaderContentBlock] {
