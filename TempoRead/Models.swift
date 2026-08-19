@@ -62,6 +62,12 @@ struct ParsedDocument {
     var pageCount: Int?
 }
 
+struct ReadingToken: Equatable {
+    var text: String
+    var isEmphasized: Bool
+    var startsParagraph: Bool
+}
+
 struct AggregateMetrics {
     var totalWords: Int
     var totalSeconds: Double

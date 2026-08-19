@@ -124,21 +124,73 @@ struct ReaderView: View {
                         .frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("Forward 25 words")
+            }
+
+            HStack(spacing: 8) {
+                Button { changeWPM(engine, by: -10) } label: {
+                    Image(systemName: "minus")
+                        .frame(width: 38, height: 38)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Decrease speed by 10 words per minute")
 
                 Button { showSpeed = true } label: {
-                    VStack(spacing: 1) {
+                    HStack(spacing: 4) {
                         Text("\(engine.wpm)").font(.headline.monospacedDigit())
                         Text("WPM").font(.caption2)
                     }
-                    .frame(width: 58, height: 48)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    .frame(width: 82, height: 38)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens the precise speed and text size controls")
+
+                Button { changeWPM(engine, by: 10) } label: {
+                    Image(systemName: "plus")
+                        .frame(width: 38, height: 38)
+                        .background(.tint, in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Increase speed by 10 words per minute")
+
+                Spacer(minLength: 6)
+
+                Button { changeTextSize(for: engine.mode, by: -2) } label: {
+                    Text("A").font(.caption)
+                        .frame(width: 38, height: 38)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Decrease text size")
+
+                Button { changeTextSize(for: engine.mode, by: 2) } label: {
+                    Text("A").font(.title3)
+                        .frame(width: 38, height: 38)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Increase text size")
             }
         }
         .padding(.horizontal, 18)
         .padding(.top, 12)
         .padding(.bottom, 10)
         .background(.ultraThinMaterial)
+    }
+
+    private func changeWPM(_ engine: ReaderEngine, by delta: Int) {
+        engine.changeWPM(engine.wpm + delta)
+        storedWPM = engine.wpm
+    }
+
+    private func changeTextSize(for mode: ReadingMode, by delta: Double) {
+        if mode == .rsvp {
+            rsvpFontSize = min(max(rsvpFontSize + delta, 36), 84)
+        } else {
+            guidedFontSize = min(max(guidedFontSize + delta, 18), 38)
+        }
     }
 
     private func speedSheet(engine: ReaderEngine) -> some View {
@@ -217,8 +269,8 @@ struct ReaderView: View {
         guard holder.engine == nil, let book = store.book(id: bookID) else { return }
         do {
             let text = try store.text(for: book)
-            let words = TextTools.words(from: text)
-            holder.engine = ReaderEngine(book: book, words: words, store: store, wpm: storedWPM)
+            let tokens = TextTools.readingTokens(from: text)
+            holder.engine = ReaderEngine(book: book, tokens: tokens, store: store, wpm: storedWPM)
             holder.engine?.mode = ReadingMode(rawValue: storedMode) ?? .rsvp
         } catch {
             loadError = error.localizedDescription
@@ -279,52 +331,100 @@ private struct RSVPReaderPane: View {
 private struct GuidedReaderPane: View {
     @ObservedObject var engine: ReaderEngine
     let fontSize: Double
-    private let wordsPerRow = 9
 
     var body: some View {
-        let rowCount = Int(ceil(Double(engine.words.count) / Double(wordsPerRow)))
-        let currentRow = engine.currentIndex / wordsPerRow
-
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(0..<rowCount, id: \.self) { row in
-                        guidedRow(row)
-                            .id(row)
-                            .padding(.horizontal, 20)
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(engine.paragraphRanges.indices, id: \.self) { paragraph in
+                        WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: 8) {
+                            ForEach(engine.paragraphRanges[paragraph], id: \.self) { index in
+                                guidedWord(at: index)
+                                    .id(index)
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, 20)
                 .padding(.vertical, 40)
             }
-            .onChange(of: currentRow) { _, newValue in
-                withAnimation(.easeOut(duration: 0.22)) {
-                    proxy.scrollTo(max(0, newValue - 2), anchor: .top)
-                }
+            .onChange(of: engine.currentIndex) { _, newValue in
+                proxy.scrollTo(newValue, anchor: .center)
             }
-            .onAppear { proxy.scrollTo(max(0, currentRow - 2), anchor: .top) }
+            .onAppear { proxy.scrollTo(engine.currentIndex, anchor: .center) }
             .contentShape(Rectangle())
             .onTapGesture { engine.togglePlayback() }
         }
     }
 
-    private func guidedRow(_ row: Int) -> some View {
-        let start = row * wordsPerRow
-        let end = min(start + wordsPerRow, engine.words.count)
-        var attributed = AttributedString()
-        for index in start..<end {
-            var part = AttributedString(engine.words[index] + (index == end - 1 ? "" : " "))
-            if index == engine.currentIndex {
-                part.backgroundColor = .accentColor.opacity(0.22)
-                part.foregroundColor = .primary
-                part.font = .system(size: fontSize, weight: .semibold, design: .rounded)
-            } else {
-                part.foregroundColor = .secondary
-                part.font = .system(size: fontSize, weight: .regular, design: .rounded)
-            }
-            attributed += part
+    private func guidedWord(at index: Int) -> some View {
+        let token = engine.tokens[index]
+        return Text(token.text)
+            .font(.system(
+                size: fontSize,
+                weight: token.isEmphasized ? .semibold : .regular,
+                design: .rounded
+            ))
+            .foregroundStyle(index == engine.currentIndex ? Color.primary : Color.secondary)
+            .padding(.horizontal, 3)
+            .padding(.vertical, 1)
+            .background(
+                index == engine.currentIndex ? Color.accentColor.opacity(0.22) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 4)
+            )
+    }
+}
+
+private struct WordWrapLayout: Layout {
+    let horizontalSpacing: CGFloat
+    let verticalSpacing: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        layout(subviews: subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let result = layout(subviews: subviews, width: bounds.width)
+        for (index, point) in result.positions.enumerated() {
+            subviews[index].place(
+                at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y),
+                anchor: .topLeading,
+                proposal: .unspecified
+            )
         }
-        return Text(attributed)
-            .lineSpacing(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func layout(subviews: Subviews, width: CGFloat) -> (size: CGSize, positions: [CGPoint]) {
+        var positions: [CGPoint] = []
+        var cursor = CGPoint.zero
+        var lineHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if cursor.x > 0, cursor.x + size.width > width {
+                cursor.x = 0
+                cursor.y += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            positions.append(cursor)
+            cursor.x += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+            usedWidth = max(usedWidth, cursor.x - horizontalSpacing)
+        }
+
+        return (
+            CGSize(width: min(usedWidth, width), height: cursor.y + lineHeight),
+            positions
+        )
     }
 }

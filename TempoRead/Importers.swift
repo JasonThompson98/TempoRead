@@ -288,7 +288,7 @@ extension Data {
 
 struct TextTools {
     static func words(from text: String) -> [String] {
-        text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        readingTokens(from: text).map(\.text)
     }
 
     static func normalize(_ text: String) -> String {
@@ -303,8 +303,12 @@ struct TextTools {
     static func htmlToText(_ html: String) -> String {
         var value = html
         value = value.replacingOccurrences(of: "(?is)<(script|style).*?>.*?</\\1>", with: " ", options: .regularExpression)
+        value = value.replacingOccurrences(of: "(?i)<(strong|b)(?:\\s[^>]*)?>", with: emphasisStart, options: .regularExpression)
+        value = value.replacingOccurrences(of: "(?i)</(strong|b)>", with: emphasisEnd, options: .regularExpression)
+        value = value.replacingOccurrences(of: "(?i)<h[1-6](?:\\s[^>]*)?>", with: emphasisStart, options: .regularExpression)
+        value = value.replacingOccurrences(of: "(?i)</h[1-6]>", with: emphasisEnd + "\n\n", options: .regularExpression)
         value = value.replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
-        value = value.replacingOccurrences(of: "(?i)</(p|div|h[1-6]|li|blockquote|section|article)>", with: "\n", options: .regularExpression)
+        value = value.replacingOccurrences(of: "(?i)</(p|div|li|blockquote|section|article)>", with: "\n\n", options: .regularExpression)
         value = value.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
         let entities: [String: String] = [
             "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"",
@@ -315,6 +319,46 @@ struct TextTools {
         value = decodeNumericEntities(value)
         return normalize(value)
     }
+
+    static func readingTokens(from text: String) -> [ReadingToken] {
+        var tokens: [ReadingToken] = []
+        var buffer = ""
+        var emphasisDepth = 0
+        var startsParagraph = true
+
+        func flush() {
+            guard !buffer.isEmpty else { return }
+            tokens.append(ReadingToken(
+                text: buffer,
+                isEmphasized: emphasisDepth > 0,
+                startsParagraph: startsParagraph
+            ))
+            buffer = ""
+            startsParagraph = false
+        }
+
+        for character in text {
+            if character == emphasisStartCharacter {
+                flush()
+                emphasisDepth += 1
+            } else if character == emphasisEndCharacter {
+                flush()
+                emphasisDepth = max(0, emphasisDepth - 1)
+            } else if character.isWhitespace {
+                flush()
+                if character == "\n" { startsParagraph = true }
+            } else {
+                buffer.append(character)
+            }
+        }
+        flush()
+        return tokens
+    }
+
+    private static let emphasisStart = "\u{E000}"
+    private static let emphasisEnd = "\u{E001}"
+    private static let emphasisStartCharacter: Character = "\u{E000}"
+    private static let emphasisEndCharacter: Character = "\u{E001}"
 
     private static func decodeNumericEntities(_ text: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: "&#(x?[0-9A-Fa-f]+);") else { return text }

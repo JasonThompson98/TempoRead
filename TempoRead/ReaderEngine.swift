@@ -10,26 +10,28 @@ final class ReaderEngine: ObservableObject {
     @Published var showControls = true
 
     let bookID: UUID
-    let words: [String]
+    let tokens: [ReadingToken]
+    let paragraphRanges: [Range<Int>]
 
     private weak var store: LibraryStore?
     private var playbackTask: Task<Void, Never>?
     private var unsavedWords = 0
     private var activeStart: Date?
 
-    init(book: BookRecord, words: [String], store: LibraryStore, wpm: Int) {
+    init(book: BookRecord, tokens: [ReadingToken], store: LibraryStore, wpm: Int) {
         self.bookID = book.id
-        self.words = words
+        self.tokens = tokens
+        self.paragraphRanges = Self.makeParagraphRanges(tokens: tokens)
         self.store = store
-        self.currentIndex = min(max(0, book.currentWordIndex), max(words.count - 1, 0))
+        self.currentIndex = min(max(0, book.currentWordIndex), max(tokens.count - 1, 0))
         self.wpm = min(max(10, (wpm / 10) * 10), 2000)
     }
 
     deinit { playbackTask?.cancel() }
 
-    var currentWord: String { words.indices.contains(currentIndex) ? words[currentIndex] : "" }
-    var progress: Double { words.isEmpty ? 0 : min(1, Double(currentIndex + 1) / Double(words.count)) }
-    var remainingWords: Int { max(0, words.count - currentIndex - 1) }
+    var currentWord: String { tokens.indices.contains(currentIndex) ? tokens[currentIndex].text : "" }
+    var progress: Double { tokens.isEmpty ? 0 : min(1, Double(currentIndex + 1) / Double(tokens.count)) }
+    var remainingWords: Int { max(0, tokens.count - currentIndex - 1) }
     var estimatedMinutesRemaining: Int {
         guard wpm > 0 else { return 0 }
         return Int(ceil(Double(remainingWords) / Double(wpm)))
@@ -38,8 +40,8 @@ final class ReaderEngine: ObservableObject {
     func togglePlayback() { isPlaying ? pause() : play() }
 
     func play() {
-        guard !words.isEmpty, !isPlaying else { return }
-        if currentIndex >= words.count - 1 { currentIndex = 0 }
+        guard !tokens.isEmpty, !isPlaying else { return }
+        if currentIndex >= tokens.count - 1 { currentIndex = 0 }
         isPlaying = true
         activeStart = Date()
         playbackTask?.cancel()
@@ -50,7 +52,7 @@ final class ReaderEngine: ObservableObject {
                 let delay = self.delayNanoseconds(for: word)
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled, self.isPlaying else { break }
-                if self.currentIndex >= self.words.count - 1 {
+                if self.currentIndex >= self.tokens.count - 1 {
                     self.pause()
                     break
                 }
@@ -72,7 +74,7 @@ final class ReaderEngine: ObservableObject {
     func jump(by delta: Int) {
         let wasPlaying = isPlaying
         if wasPlaying { pause() }
-        currentIndex = min(max(0, currentIndex + delta), max(words.count - 1, 0))
+        currentIndex = min(max(0, currentIndex + delta), max(tokens.count - 1, 0))
         store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
         if wasPlaying { play() }
     }
@@ -80,7 +82,7 @@ final class ReaderEngine: ObservableObject {
     func seek(to fraction: Double) {
         let wasPlaying = isPlaying
         if wasPlaying { pause() }
-        let target = Int((Double(max(words.count - 1, 0)) * min(max(fraction, 0), 1)).rounded())
+        let target = Int((Double(max(tokens.count - 1, 0)) * min(max(fraction, 0), 1)).rounded())
         currentIndex = target
         store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
         if wasPlaying { play() }
@@ -116,6 +118,18 @@ final class ReaderEngine: ObservableObject {
         else if trimmed.hasSuffix(",") { multiplier = 1.25 }
         if trimmed.count >= 14 { multiplier *= 1.15 }
         return UInt64(base * multiplier * 1_000_000_000)
+    }
+
+    private static func makeParagraphRanges(tokens: [ReadingToken]) -> [Range<Int>] {
+        guard !tokens.isEmpty else { return [] }
+        var starts = [0]
+        for index in tokens.indices.dropFirst() where tokens[index].startsParagraph {
+            starts.append(index)
+        }
+        return starts.indices.map { index in
+            let end = index + 1 < starts.count ? starts[index + 1] : tokens.count
+            return starts[index]..<end
+        }
     }
 }
 
