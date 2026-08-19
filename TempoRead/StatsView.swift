@@ -109,11 +109,10 @@ struct StatsView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("By book").font(.title3.bold())
                         ForEach(store.books) { book in
-                            let metrics = store.metrics(for: book.id)
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(book.title).font(.headline).lineLimit(1)
-                                    Text("\(metrics.averageWPM) WPM • \(metrics.readingSeconds.shortDuration) • \(book.progressPercent)%")
+                                    Text("\(book.averageWPM) WPM • \(book.readingSeconds.shortDuration) • \(book.progressPercent)%")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

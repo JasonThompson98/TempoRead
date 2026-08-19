@@ -25,9 +25,9 @@ struct LibraryView: View {
             if let selectedCollection, book.collection != selectedCollection { return false }
             switch shelf {
             case .all: return true
-            case .wantToRead: return book.status == .wantToRead
-            case .reading: return book.status == .reading
-            case .finished: return book.status == .finished
+            case .wantToRead: return book.effectiveStatus == .wantToRead
+            case .reading: return book.effectiveStatus == .reading
+            case .finished: return book.effectiveStatus == .finished
             }
         }
         let matches = query.isEmpty ? shelfBooks : shelfBooks.filter { book in
@@ -55,17 +55,13 @@ struct LibraryView: View {
             ScrollView {
                 LazyVStack(spacing: 18) {
                     header
-                    if store.isLoading {
-                        ProgressView("Loading library…")
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 80)
-                    } else if store.books.isEmpty {
+                    if store.books.isEmpty {
                         EmptyLibraryCard { showImporter = true }
                     } else {
                         aggregateStrip
                         shelfPicker
                         if let recent = store.books
-                            .filter({ $0.status == .reading })
+                            .filter({ $0.effectiveStatus == .reading })
                             .sorted(by: { ($0.lastReadAt ?? .distantPast) > ($1.lastReadAt ?? .distantPast) })
                             .first {
                             VStack(alignment: .leading, spacing: 10) {
@@ -208,7 +204,7 @@ struct LibraryView: View {
         Menu("Status") {
             ForEach(BookStatus.allCases) { status in
                 Button { store.setStatus(status, for: book.id) } label: {
-                    Label(status.rawValue, systemImage: book.status == status ? "checkmark" : "circle")
+                    Label(status.rawValue, systemImage: book.effectiveStatus == status ? "checkmark" : "circle")
                 }
             }
         }
@@ -383,7 +379,7 @@ private struct BookGridCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14))
 
                 Text(book.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
-                Text(book.author?.isEmpty == false ? book.author! : book.status.rawValue)
+                Text(book.author?.isEmpty == false ? book.author! : book.effectiveStatus.rawValue)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 ProgressView(value: book.progress)
             }

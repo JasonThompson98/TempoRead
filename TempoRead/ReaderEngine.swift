@@ -1,20 +1,10 @@
 import Foundation
-import Combine
+import SwiftUI
 
 @MainActor
 final class ReaderEngine: ObservableObject {
     @Published var mode: ReadingMode = .book {
-        willSet {
-            guard newValue != mode else { return }
-            if isPlaying { pause() }
-            recordBookSegmentIfNeeded(mode: mode)
-        }
-        didSet {
-            guard mode != oldValue else { return }
-            sessionID = UUID()
-            sessionStartedAt = Date()
-            sessionStartIndex = currentIndex
-        }
+        didSet { if mode != oldValue, isPlaying { pause() } }
     }
     @Published var isPlaying = false
     @Published var currentIndex: Int
@@ -40,9 +30,10 @@ final class ReaderEngine: ObservableObject {
     private var unsavedWords = 0
     private var activeStart: Date?
     private var firstPlaybackAt: Date?
-    private var sessionID: UUID
-    private var sessionStartedAt: Date
-    private var sessionStartIndex: Int
+    private let sessionStartedAt = Date()
+    private let sessionStartIndex: Int
+    private var sessionWords = 0
+    private var sessionSeconds = 0.0
     private var sessionRecorded = false
     private var backHistory: [Int] = []
     private var forwardHistory: [Int] = []
@@ -70,8 +61,6 @@ final class ReaderEngine: ObservableObject {
         self.store = store
         let startingIndex = min(max(0, book.currentWordIndex), max(document.tokens.count - 1, 0))
         self.currentIndex = startingIndex
-        self.sessionID = UUID()
-        self.sessionStartedAt = Date()
         self.sessionStartIndex = startingIndex
         self.wpm = min(max(10, (wpm / 10) * 10), 2000)
         self.pacing = pacing
@@ -238,7 +227,20 @@ final class ReaderEngine: ObservableObject {
         pause()
         guard !sessionRecorded else { return }
         sessionRecorded = true
-        recordBookSegmentIfNeeded(mode: mode)
+        if mode == .book, sessionSeconds < 1 {
+            sessionSeconds = Date().timeIntervalSince(sessionStartedAt)
+            sessionWords = max(sessionWords, abs(currentIndex - sessionStartIndex))
+            store?.updateProgress(
+                bookID: bookID,
+                currentWordIndex: currentIndex,
+                wordsTraversedDelta: sessionWords,
+                readingSecondsDelta: sessionSeconds
+            )
+        }
+        store?.addSession(ReadingSession(
+            id: UUID(), bookID: bookID, startedAt: sessionStartedAt, endedAt: Date(),
+            wordsRead: sessionWords, readingSeconds: sessionSeconds, mode: mode
+        ))
     }
 
     func submitCheckpoint(rating: Int) {
@@ -330,33 +332,16 @@ final class ReaderEngine: ObservableObject {
         if let activeStart {
             seconds = Date().timeIntervalSince(activeStart)
         }
-        store?.recordProgress(
+        store?.updateProgress(
             bookID: bookID,
             currentWordIndex: currentIndex,
-            sessionID: sessionID,
-            sessionStartedAt: sessionStartedAt,
-            mode: mode,
             wordsTraversedDelta: unsavedWords,
             readingSecondsDelta: seconds
         )
+        sessionWords += unsavedWords
+        sessionSeconds += seconds
         unsavedWords = 0
         self.activeStart = keepActive && isPlaying ? Date() : nil
-    }
-
-    private func recordBookSegmentIfNeeded(mode: ReadingMode) {
-        guard mode == .book else { return }
-        let seconds = Date().timeIntervalSince(sessionStartedAt)
-        let words = abs(currentIndex - sessionStartIndex)
-        guard seconds >= 1 || words > 0 else { return }
-        store?.recordProgress(
-            bookID: bookID,
-            currentWordIndex: currentIndex,
-            sessionID: sessionID,
-            sessionStartedAt: sessionStartedAt,
-            mode: mode,
-            wordsTraversedDelta: words,
-            readingSecondsDelta: seconds
-        )
     }
 
     private func delayNanoseconds(for displayedTokens: [ReadingToken]) -> UInt64 {
@@ -416,5 +401,46 @@ final class ReaderEngine: ObservableObject {
             let upper = min(max(lower + 1, nextStart), tokenCount)
             return lower..<upper
         }
+    }
+}
+
+struct ORPWord: View {
+    let word: String
+    let font: Font
+    let characterSpacing: CGFloat
+    let fastPrefix: Bool
+    let italic: Bool
+
+    private var pivot: Int {
+        let chars = Array(word)
+        guard !chars.isEmpty else { return 0 }
+        switch chars.count {
+        case 0...1: return 0
+        case 2...5: return 1
+        case 6...9: return 2
+        case 10...13: return 3
+        default: return min(4, chars.count - 1)
+        }
+    }
+
+    var body: some View {
+        let characters = Array(word)
+        HStack(spacing: characterSpacing) {
+            ForEach(characters.indices, id: \.self) { index in
+                character(characters[index], at: index)
+            }
+        }
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.45)
+        .accessibilityLabel(word)
+    }
+
+    private func character(_ character: Character, at index: Int) -> Text {
+        var text = Text(String(character))
+            .font(font.weight(fastPrefix && index < 2 ? .bold : (fastPrefix ? .regular : .semibold)))
+        if italic { text = text.italic() }
+        if index == pivot { text = text.foregroundColor(.accentColor) }
+        return text
     }
 }
