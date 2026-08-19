@@ -438,6 +438,8 @@ struct TextTools {
         value = value.replacingOccurrences(of: "(?is)<(script|style).*?>.*?</\\1>", with: " ", options: .regularExpression)
         value = value.replacingOccurrences(of: "(?i)<(strong|b)(?:\\s[^>]*)?>", with: emphasisStart, options: .regularExpression)
         value = value.replacingOccurrences(of: "(?i)</(strong|b)>", with: emphasisEnd, options: .regularExpression)
+        value = value.replacingOccurrences(of: "(?i)<(em|i)(?:\\s[^>]*)?>", with: italicStart, options: .regularExpression)
+        value = value.replacingOccurrences(of: "(?i)</(em|i)>", with: italicEnd, options: .regularExpression)
         value = value.replacingOccurrences(of: "(?i)<h[1-6](?:\\s[^>]*)?>", with: emphasisStart, options: .regularExpression)
         value = value.replacingOccurrences(of: "(?i)</h[1-6]>", with: emphasisEnd + "\n\n", options: .regularExpression)
         value = value.replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
@@ -457,6 +459,7 @@ struct TextTools {
         var tokens: [ReadingToken] = []
         var buffer = ""
         var emphasisDepth = 0
+        var italicDepth = 0
         var startsParagraph = true
 
         func flush() {
@@ -464,6 +467,7 @@ struct TextTools {
             tokens.append(ReadingToken(
                 text: buffer,
                 isEmphasized: emphasisDepth > 0,
+                isItalic: italicDepth > 0,
                 startsParagraph: startsParagraph
             ))
             buffer = ""
@@ -477,6 +481,12 @@ struct TextTools {
             } else if character == emphasisEndCharacter {
                 flush()
                 emphasisDepth = max(0, emphasisDepth - 1)
+            } else if character == italicStartCharacter {
+                flush()
+                italicDepth += 1
+            } else if character == italicEndCharacter {
+                flush()
+                italicDepth = max(0, italicDepth - 1)
             } else if character.isWhitespace {
                 flush()
                 if character == "\n" { startsParagraph = true }
@@ -522,8 +532,12 @@ struct TextTools {
 
     private static let emphasisStart = "\u{E000}"
     private static let emphasisEnd = "\u{E001}"
+    private static let italicStart = "\u{E002}"
+    private static let italicEnd = "\u{E003}"
     private static let emphasisStartCharacter: Character = "\u{E000}"
     private static let emphasisEndCharacter: Character = "\u{E001}"
+    private static let italicStartCharacter: Character = "\u{E002}"
+    private static let italicEndCharacter: Character = "\u{E003}"
 
     private static func htmlAttribute(_ name: String, in tag: String) -> String? {
         let escapedName = NSRegularExpression.escapedPattern(for: name)

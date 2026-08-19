@@ -42,11 +42,81 @@ enum ReaderTheme: String, CaseIterable, Identifiable {
 }
 
 enum ReaderFont: String, CaseIterable, Identifiable {
+    case fast = "Fast Sans"
     case rounded = "Rounded"
     case serif = "Serif"
     case classic = "Classic"
     case monospaced = "Monospaced"
     var id: String { rawValue }
+}
+
+enum GuideHighlightStyle: String, CaseIterable, Identifiable {
+    case spotlight = "Spotlight"
+    case marker = "Marker"
+    case underline = "Underline"
+    var id: String { rawValue }
+}
+
+enum ReaderOrientationLock: String, CaseIterable, Identifiable {
+    case system = "System"
+    case portrait = "Portrait"
+    case landscape = "Landscape"
+    var id: String { rawValue }
+}
+
+enum PacingPreset: String, CaseIterable, Identifiable {
+    case recommended = "Balanced"
+    case smooth = "Smooth"
+    case comprehension = "Comprehension"
+    case custom = "Custom"
+    var id: String { rawValue }
+
+    var label: String { self == .recommended ? "Balanced (Recommended)" : rawValue }
+}
+
+struct ReaderPacing: Equatable {
+    var enabled: Bool
+    var sentenceMultiplier: Double
+    var clauseMultiplier: Double
+    var commaMultiplier: Double
+    var longWordMultiplier: Double
+    var imagePauseSeconds: Double
+
+    static let recommended = ReaderPacing(
+        enabled: true,
+        sentenceMultiplier: 1.75,
+        clauseMultiplier: 1.4,
+        commaMultiplier: 1.2,
+        longWordMultiplier: 1.12,
+        imagePauseSeconds: 0.8
+    )
+
+    static let smooth = ReaderPacing(
+        enabled: true,
+        sentenceMultiplier: 1.45,
+        clauseMultiplier: 1.25,
+        commaMultiplier: 1.12,
+        longWordMultiplier: 1.08,
+        imagePauseSeconds: 0.55
+    )
+
+    static let comprehension = ReaderPacing(
+        enabled: true,
+        sentenceMultiplier: 2.1,
+        clauseMultiplier: 1.65,
+        commaMultiplier: 1.35,
+        longWordMultiplier: 1.2,
+        imagePauseSeconds: 1.0
+    )
+
+    static func preset(_ preset: PacingPreset) -> ReaderPacing? {
+        switch preset {
+        case .recommended: return .recommended
+        case .smooth: return .smooth
+        case .comprehension: return .comprehension
+        case .custom: return nil
+        }
+    }
 }
 
 struct BookRecord: Identifiable, Codable, Hashable {
@@ -141,7 +211,10 @@ struct ParsedImage {
 struct ReadingToken: Codable, Equatable {
     var text: String
     var isEmphasized: Bool
+    var isItalic: Bool?
     var startsParagraph: Bool
+
+    var italicized: Bool { isItalic ?? false }
 }
 
 struct DocumentChapter: Identifiable, Codable, Equatable {

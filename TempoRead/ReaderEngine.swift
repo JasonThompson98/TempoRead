@@ -12,7 +12,7 @@ final class ReaderEngine: ObservableObject {
     @Published var showControls = true
     @Published var pendingCheckpoint: DocumentChapter?
 
-    @Published var adaptivePacing: Bool
+    @Published var pacing: ReaderPacing
     @Published var speedRamping: Bool
     @Published var comprehensionCheckpoints: Bool
     @Published var phraseSize: Int
@@ -43,7 +43,7 @@ final class ReaderEngine: ObservableObject {
         document: BookDocument,
         store: LibraryStore,
         wpm: Int,
-        adaptivePacing: Bool = true,
+        pacing: ReaderPacing = .recommended,
         speedRamping: Bool = false,
         comprehensionCheckpoints: Bool = false,
         phraseSize: Int = 3
@@ -63,7 +63,7 @@ final class ReaderEngine: ObservableObject {
         self.currentIndex = startingIndex
         self.sessionStartIndex = startingIndex
         self.wpm = min(max(10, (wpm / 10) * 10), 2000)
-        self.adaptivePacing = adaptivePacing
+        self.pacing = pacing
         self.speedRamping = speedRamping
         self.comprehensionCheckpoints = comprehensionCheckpoints
         self.phraseSize = min(max(2, phraseSize), 5)
@@ -119,9 +119,9 @@ final class ReaderEngine: ObservableObject {
                 let end = min(self.tokens.count, self.currentIndex + self.playbackStep)
                 let displayedTokens = Array(self.tokens[self.currentIndex..<end])
                 var delay = self.delayNanoseconds(for: displayedTokens)
-                if self.adaptivePacing,
+                if self.pacing.enabled,
                    self.imageAnchors.contains(self.currentIndex) {
-                    delay += 800_000_000
+                    delay += UInt64(self.pacing.imagePauseSeconds * 1_000_000_000)
                 }
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled, self.isPlaying else { break }
@@ -340,15 +340,20 @@ final class ReaderEngine: ObservableObject {
         let rampFactor = speedRamping ? 0.7 + 0.3 * rampProgress : 1
         let effectiveWPM = max(10, Double(wpm) * rampFactor)
         let base = 60.0 / effectiveWPM * Double(max(displayedTokens.count, 1))
-        guard adaptivePacing, let last = displayedTokens.last else {
+        guard pacing.enabled, let last = displayedTokens.last else {
             return UInt64(base * 1_000_000_000)
         }
         let trimmed = last.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let punctuation = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'\u{2019}\u{201D})]}"))
         var multiplier = 1.0
-        if trimmed.hasSuffix(".") || trimmed.hasSuffix("!") || trimmed.hasSuffix("?") { multiplier = 1.8 }
-        else if trimmed.hasSuffix(";") || trimmed.hasSuffix(":") { multiplier = 1.45 }
-        else if trimmed.hasSuffix(",") { multiplier = 1.25 }
-        if trimmed.count >= 14 { multiplier *= 1.15 }
+        if punctuation.hasSuffix(".") || punctuation.hasSuffix("!") || punctuation.hasSuffix("?") || punctuation.hasSuffix("\u{2026}") {
+            multiplier = pacing.sentenceMultiplier
+        } else if punctuation.hasSuffix(";") || punctuation.hasSuffix(":") {
+            multiplier = pacing.clauseMultiplier
+        } else if punctuation.hasSuffix(",") {
+            multiplier = pacing.commaMultiplier
+        }
+        if trimmed.count >= 14 { multiplier *= pacing.longWordMultiplier }
         return UInt64(base * multiplier * 1_000_000_000)
     }
 
@@ -392,37 +397,41 @@ final class ReaderEngine: ObservableObject {
 
 struct ORPWord: View {
     let word: String
-    let fontSize: CGFloat
+    let font: Font
+    let characterSpacing: CGFloat
+    let fastPrefix: Bool
+    let italic: Bool
 
-    private var parts: (String, String, String) {
+    private var pivot: Int {
         let chars = Array(word)
-        guard !chars.isEmpty else { return ("", "", "") }
-        let pivot: Int
+        guard !chars.isEmpty else { return 0 }
         switch chars.count {
-        case 0...1: pivot = 0
-        case 2...5: pivot = 1
-        case 6...9: pivot = 2
-        case 10...13: pivot = 3
-        default: pivot = min(4, chars.count - 1)
+        case 0...1: return 0
+        case 2...5: return 1
+        case 6...9: return 2
+        case 10...13: return 3
+        default: return min(4, chars.count - 1)
         }
-        return (
-            String(chars.prefix(pivot)),
-            String(chars[pivot]),
-            String(chars.dropFirst(pivot + 1))
-        )
     }
 
     var body: some View {
-        let value = parts
-        HStack(spacing: 0) {
-            Text(value.0)
-            Text(value.1).foregroundStyle(.tint)
-            Text(value.2)
+        let characters = Array(word)
+        HStack(spacing: characterSpacing) {
+            ForEach(characters.indices, id: \.self) { index in
+                character(characters[index], at: index)
+            }
         }
-        .font(.system(size: fontSize, weight: .semibold, design: .rounded))
         .monospacedDigit()
         .lineLimit(1)
         .minimumScaleFactor(0.45)
         .accessibilityLabel(word)
+    }
+
+    private func character(_ character: Character, at index: Int) -> Text {
+        var text = Text(String(character))
+            .font(font.weight(fastPrefix && index < 2 ? .bold : (fastPrefix ? .regular : .semibold)))
+        if italic { text = text.italic() }
+        if index == pivot { text = text.foregroundColor(.accentColor) }
+        return text
     }
 }
