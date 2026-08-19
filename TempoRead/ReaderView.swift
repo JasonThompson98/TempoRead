@@ -29,6 +29,7 @@ struct ReaderView: View {
     @State private var showAppearance = false
     @State private var annotationIndex: Int?
     @State private var loadError: String?
+    @GestureState private var dismissTranslation: CGFloat = 0
 
     private var theme: ReaderTheme { ReaderTheme(rawValue: themeName) ?? .system }
     private var readerFont: ReaderFont { ReaderFont(rawValue: fontName) ?? .rounded }
@@ -50,6 +51,9 @@ struct ReaderView: View {
         }
         .onDisappear { holder.engine?.finishSession() }
         .preferredColorScheme(theme.preferredColorScheme)
+        .offset(y: max(0, dismissTranslation))
+        .simultaneousGesture(dismissGesture)
+        .animation(.interactiveSpring(response: 0.3, dampingFraction: 0.86), value: dismissTranslation)
         .overlay {
             Color.black.opacity(max(0, 1 - readerBrightness) * 0.65)
                 .ignoresSafeArea()
@@ -115,9 +119,7 @@ struct ReaderView: View {
     private func topBar(engine: ReaderEngine, book: BookRecord) -> some View {
         HStack(spacing: 12) {
             Button {
-                engine.finishSession()
-                storedWPM = engine.wpm
-                dismiss()
+                closeReader(engine)
             } label: {
                 Image(systemName: "chevron.down")
                     .frame(width: 36, height: 36)
@@ -153,6 +155,32 @@ struct ReaderView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+
+    private var dismissGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .updating($dismissTranslation) { value, state, _ in
+                let vertical = value.translation.height
+                let canDrag = holder.engine?.mode != .book || value.startLocation.y < 120
+                if canDrag, vertical > 0, abs(vertical) > abs(value.translation.width) {
+                    state = vertical
+                }
+            }
+            .onEnded { value in
+                let canDrag = holder.engine?.mode != .book || value.startLocation.y < 120
+                let isDownward = value.translation.height > abs(value.translation.width)
+                if canDrag, isDownward,
+                   (value.translation.height > 120 || value.predictedEndTranslation.height > 220),
+                   let engine = holder.engine {
+                    closeReader(engine)
+                }
+            }
+    }
+
+    private func closeReader(_ engine: ReaderEngine) {
+        engine.finishSession()
+        storedWPM = engine.wpm
+        dismiss()
     }
 
     private func bottomControls(engine: ReaderEngine, book: BookRecord) -> some View {
@@ -539,13 +567,8 @@ private struct BookReaderPane: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
-                    ForEach(engine.paragraphRanges.indices, id: \.self) { paragraph in
-                        WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
-                            ForEach(engine.paragraphRanges[paragraph], id: \.self) { index in
-                                bookWord(at: index, annotations: annotations)
-                                    .id(index)
-                            }
-                        }
+                    ForEach(engine.contentBlocks(in: 0..<engine.tokens.count)) { block in
+                        contentBlock(block, annotations: annotations, imageMaxHeight: 320)
                     }
                 }
                 .padding(.horizontal, margin)
@@ -568,12 +591,8 @@ private struct BookReaderPane: View {
             ForEach(pages.indices, id: \.self) { page in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
-                        ForEach(paragraphSlices(in: pages[page]), id: \.lowerBound) { range in
-                            WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
-                                ForEach(range, id: \.self) { index in
-                                    bookWord(at: index, annotations: annotations)
-                                }
-                            }
+                        ForEach(engine.contentBlocks(in: pages[page])) { block in
+                            contentBlock(block, annotations: annotations, imageMaxHeight: 300)
                         }
                     }
                     .padding(.horizontal, margin)
@@ -591,11 +610,22 @@ private struct BookReaderPane: View {
         }
     }
 
-    private func paragraphSlices(in page: Range<Int>) -> [Range<Int>] {
-        engine.paragraphRanges.compactMap { paragraph in
-            let lower = max(paragraph.lowerBound, page.lowerBound)
-            let upper = min(paragraph.upperBound, page.upperBound)
-            return lower < upper ? lower..<upper : nil
+    @ViewBuilder
+    private func contentBlock(
+        _ block: ReaderContentBlock,
+        annotations: [ReadingAnnotation],
+        imageMaxHeight: CGFloat
+    ) -> some View {
+        switch block {
+        case .text(_, let range):
+            WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
+                ForEach(range, id: \.self) { index in
+                    bookWord(at: index, annotations: annotations)
+                        .id(index)
+                }
+            }
+        case .image(let image):
+            InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
         }
     }
 
@@ -630,27 +660,119 @@ private struct GuidedReaderPane: View {
     let lineSpacing: Double
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: lineSpacing * 1.8) {
-                    ForEach(engine.paragraphRanges.indices, id: \.self) { paragraph in
-                        WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
-                            ForEach(engine.paragraphRanges[paragraph], id: \.self) { index in
-                                guidedWord(at: index)
-                                    .id(index)
-                            }
+        GeometryReader { geometry in
+            let pages = pageRanges(for: geometry.size)
+            let page = pageIndex(containing: engine.currentIndex, in: pages)
+
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: lineSpacing * 1.8) {
+                    if pages.indices.contains(page) {
+                        ForEach(engine.contentBlocks(in: pages[page])) { block in
+                            guidedContentBlock(
+                                block,
+                                imageMaxHeight: min(190, geometry.size.height * 0.32)
+                            )
                         }
                     }
                 }
                 .padding(.horizontal, margin)
-                .padding(.vertical, 40)
+                .padding(.top, 24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .id(page)
+                .transition(.opacity)
+
+                HStack {
+                    Text(engine.currentChapter?.title ?? "Guided reading")
+                        .lineLimit(1)
+                    Spacer()
+                    Text("Page \(page + 1) of \(max(pages.count, 1))")
+                        .monospacedDigit()
+                }
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, margin)
+                .padding(.bottom, 8)
             }
-            .onChange(of: engine.currentIndex) { _, newValue in
-                proxy.scrollTo(newValue, anchor: .center)
-            }
-            .onAppear { proxy.scrollTo(engine.currentIndex, anchor: .center) }
             .contentShape(Rectangle())
             .onTapGesture { engine.togglePlayback() }
+            .animation(.easeOut(duration: 0.16), value: page)
+        }
+    }
+
+    private func pageRanges(for size: CGSize) -> [Range<Int>] {
+        guard !engine.tokens.isEmpty else { return [] }
+        let marginValue = CGFloat(margin)
+        let fontSizeValue = CGFloat(fontSize)
+        let lineSpacingValue = CGFloat(lineSpacing)
+        let availableWidth = max(120, size.width - marginValue * 2)
+        let lineHeight = max(fontSizeValue + lineSpacingValue + 4, 20)
+        let maxLines = max(2, Int((size.height - 54) / lineHeight))
+        let imageLineCost = max(3, Int(min(190, size.height * 0.32) / lineHeight) + 1)
+        let spaceWidth = fontSizeValue * 0.24
+
+        var pages: [Range<Int>] = []
+        var pageStart = 0
+        var line = 1
+        var lineWidth: CGFloat = 0
+
+        for index in engine.tokens.indices {
+            let anchoredImages = engine.images.filter { $0.anchorWordIndex == index }.count
+            if anchoredImages > 0 {
+                if lineWidth > 0 {
+                    line += 1
+                    lineWidth = 0
+                }
+                let requiredLines = anchoredImages * imageLineCost
+                if line + requiredLines - 1 > maxLines, index > pageStart {
+                    pages.append(pageStart..<index)
+                    pageStart = index
+                    line = 1
+                }
+                line += requiredLines
+            }
+
+            let token = engine.tokens[index]
+            let estimatedWordWidth = min(
+                availableWidth,
+                max(fontSizeValue * 0.55, CGFloat(token.text.count) * fontSizeValue * 0.53 + 6)
+            )
+
+            if index > pageStart, token.startsParagraph {
+                line += 1
+                lineWidth = 0
+            }
+            if lineWidth > 0, lineWidth + spaceWidth + estimatedWordWidth > availableWidth {
+                line += 1
+                lineWidth = 0
+            }
+            if line > maxLines, index > pageStart {
+                pages.append(pageStart..<index)
+                pageStart = index
+                line = 1
+                lineWidth = 0
+            }
+            lineWidth += (lineWidth > 0 ? spaceWidth : 0) + estimatedWordWidth
+        }
+        pages.append(pageStart..<engine.tokens.count)
+        return pages
+    }
+
+    private func pageIndex(containing wordIndex: Int, in pages: [Range<Int>]) -> Int {
+        pages.firstIndex(where: { $0.contains(wordIndex) }) ?? max(pages.count - 1, 0)
+    }
+
+    @ViewBuilder
+    private func guidedContentBlock(_ block: ReaderContentBlock, imageMaxHeight: CGFloat) -> some View {
+        switch block {
+        case .text(_, let range):
+            WordWrapLayout(horizontalSpacing: fontSize * 0.24, verticalSpacing: lineSpacing) {
+                ForEach(range, id: \.self) { index in
+                    guidedWord(at: index)
+                        .id(index)
+                }
+            }
+        case .image(let image):
+            InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
         }
     }
 
@@ -669,6 +791,40 @@ private struct GuidedReaderPane: View {
                 index == engine.currentIndex ? Color.accentColor.opacity(0.22) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 4)
             )
+    }
+}
+
+private struct InlineDocumentImageView: View {
+    @EnvironmentObject private var store: LibraryStore
+    let image: DocumentImage
+    let bookID: UUID
+    let maxHeight: CGFloat
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if let renderedImage = store.inlineImage(image, bookID: bookID) {
+                Image(uiImage: renderedImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: maxHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .accessibilityLabel(image.altText ?? "Book image")
+            } else {
+                Label(image.altText ?? "Image unavailable", systemImage: "photo")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 72)
+                    .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let caption = image.altText?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+                Text(caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 

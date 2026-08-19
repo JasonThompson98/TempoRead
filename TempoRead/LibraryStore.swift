@@ -6,6 +6,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var books: [BookRecord] = []
     @Published private(set) var activity = ReaderActivity()
     @Published private(set) var coverImages: [UUID: UIImage] = [:]
+    @Published private(set) var inlineImageCache: [String: UIImage] = [:]
     @Published var isImporting = false
     @Published var importStatus: String?
     @Published var importError: String?
@@ -44,6 +45,10 @@ final class LibraryStore: ObservableObject {
 
     func coverImage(for book: BookRecord) -> UIImage? {
         coverImages[book.id]
+    }
+
+    func inlineImage(_ image: DocumentImage, bookID: UUID) -> UIImage? {
+        inlineImageCache[inlineImageKey(bookID: bookID, fileName: image.assetFileName)]
     }
 
     func annotations(for bookID: UUID) -> [ReadingAnnotation] {
@@ -176,6 +181,7 @@ final class LibraryStore: ObservableObject {
         let textURL = textsDirectory.appendingPathComponent(textFileName)
         let documentURL = documentsDirectory.appendingPathComponent("\(id.uuidString).json")
         let coverURL = coversDirectory.appendingPathComponent("\(id.uuidString).cover")
+        let inlineAssetDirectory = inlineAssetsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
 
         do {
             if fileManager.fileExists(atPath: localSource.path) {
@@ -192,7 +198,28 @@ final class LibraryStore: ObservableObject {
             }.value
 
             let normalized = TextTools.normalize(parsed.text)
-            let document = BookDocument.build(text: normalized, parsedChapters: parsed.chapters)
+            try fileManager.createDirectory(at: inlineAssetDirectory, withIntermediateDirectories: true)
+            var documentImages: [DocumentImage] = []
+            for parsedImage in parsed.images {
+                let imageID = UUID()
+                let fileName = "\(imageID.uuidString).asset"
+                try parsedImage.data.write(to: inlineAssetDirectory.appendingPathComponent(fileName), options: .atomic)
+                let documentImage = DocumentImage(
+                    id: imageID,
+                    assetFileName: fileName,
+                    altText: parsedImage.altText,
+                    anchorWordIndex: parsedImage.anchorWordIndex
+                )
+                documentImages.append(documentImage)
+                if let image = UIImage(data: parsedImage.data) {
+                    inlineImageCache[inlineImageKey(bookID: id, fileName: fileName)] = image
+                }
+            }
+            let document = BookDocument.build(
+                text: normalized,
+                parsedChapters: parsed.chapters,
+                images: documentImages
+            )
             guard !document.tokens.isEmpty else { throw ReaderError.emptyDocument }
 
             try normalized.write(to: textURL, atomically: true, encoding: .utf8)
@@ -226,6 +253,8 @@ final class LibraryStore: ObservableObject {
             try? fileManager.removeItem(at: textURL)
             try? fileManager.removeItem(at: documentURL)
             try? fileManager.removeItem(at: coverURL)
+            try? fileManager.removeItem(at: inlineAssetDirectory)
+            inlineImageCache = inlineImageCache.filter { !$0.key.hasPrefix("\(id.uuidString)/") }
             throw error
         }
     }
@@ -257,7 +286,9 @@ final class LibraryStore: ObservableObject {
         try? fileManager.removeItem(at: textsDirectory.appendingPathComponent(book.textFileName))
         try? fileManager.removeItem(at: documentsDirectory.appendingPathComponent("\(book.id.uuidString).json"))
         try? fileManager.removeItem(at: coversDirectory.appendingPathComponent("\(book.id.uuidString).cover"))
+        try? fileManager.removeItem(at: inlineAssetsDirectory.appendingPathComponent(book.id.uuidString, isDirectory: true))
         coverImages.removeValue(forKey: book.id)
+        inlineImageCache = inlineImageCache.filter { !$0.key.hasPrefix("\(book.id.uuidString)/") }
         activity.annotations.removeAll { $0.bookID == book.id }
         activity.sessions.removeAll { $0.bookID == book.id }
         activity.comprehensionChecks.removeAll { $0.bookID == book.id }
@@ -278,6 +309,7 @@ final class LibraryStore: ObservableObject {
     private var sourcesDirectory: URL { rootDirectory.appendingPathComponent("Sources", isDirectory: true) }
     private var documentsDirectory: URL { rootDirectory.appendingPathComponent("Documents", isDirectory: true) }
     private var coversDirectory: URL { rootDirectory.appendingPathComponent("Covers", isDirectory: true) }
+    private var inlineAssetsDirectory: URL { rootDirectory.appendingPathComponent("InlineAssets", isDirectory: true) }
     private var metadataURL: URL { rootDirectory.appendingPathComponent("library.json") }
     private var activityURL: URL { rootDirectory.appendingPathComponent("activity.json") }
 
@@ -286,6 +318,7 @@ final class LibraryStore: ObservableObject {
         try fileManager.createDirectory(at: sourcesDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: inlineAssetsDirectory, withIntermediateDirectories: true)
     }
 
     private func load() {
@@ -304,6 +337,18 @@ final class LibraryStore: ObservableObject {
             let url = coversDirectory.appendingPathComponent("\(book.id.uuidString).cover")
             if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
                 coverImages[book.id] = image
+            }
+            let documentURL = documentsDirectory.appendingPathComponent("\(book.id.uuidString).json")
+            if let documentData = try? Data(contentsOf: documentURL),
+               let document = try? JSONDecoder().decode(BookDocument.self, from: documentData) {
+                for documentImage in document.inlineImages {
+                    let assetURL = inlineAssetsDirectory
+                        .appendingPathComponent(book.id.uuidString, isDirectory: true)
+                        .appendingPathComponent(documentImage.assetFileName)
+                    if let data = try? Data(contentsOf: assetURL), let image = UIImage(data: data) {
+                        inlineImageCache[inlineImageKey(bookID: book.id, fileName: documentImage.assetFileName)] = image
+                    }
+                }
             }
         }
     }
@@ -335,6 +380,10 @@ final class LibraryStore: ObservableObject {
         } catch {
             print("TempoRead activity save failed: \(error)")
         }
+    }
+
+    private func inlineImageKey(bookID: UUID, fileName: String) -> String {
+        "\(bookID.uuidString)/\(fileName)"
     }
 
     static func format(for url: URL) throws -> BookFormat {

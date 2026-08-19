@@ -20,6 +20,7 @@ final class ReaderEngine: ObservableObject {
     let bookID: UUID
     let tokens: [ReadingToken]
     let chapters: [DocumentChapter]
+    let images: [DocumentImage]
     let paragraphRanges: [Range<Int>]
 
     private weak var store: LibraryStore?
@@ -48,6 +49,7 @@ final class ReaderEngine: ObservableObject {
         self.bookID = book.id
         self.tokens = document.tokens
         self.chapters = document.chapters
+        self.images = document.inlineImages
         self.paragraphRanges = Self.makeParagraphRanges(tokens: document.tokens)
         self.store = store
         let startingIndex = min(max(0, book.currentWordIndex), max(document.tokens.count - 1, 0))
@@ -95,7 +97,11 @@ final class ReaderEngine: ObservableObject {
             while !Task.isCancelled && self.isPlaying {
                 let end = min(self.tokens.count, self.currentIndex + self.playbackStep)
                 let displayedTokens = Array(self.tokens[self.currentIndex..<end])
-                let delay = self.delayNanoseconds(for: displayedTokens)
+                var delay = self.delayNanoseconds(for: displayedTokens)
+                if self.adaptivePacing,
+                   self.images.contains(where: { $0.anchorWordIndex == self.currentIndex }) {
+                    delay += 800_000_000
+                }
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled, self.isPlaying else { break }
                 if self.currentIndex >= self.tokens.count - 1 {
@@ -216,6 +222,39 @@ final class ReaderEngine: ObservableObject {
         let lower = min(max(0, range.lowerBound), max(tokens.count - 1, 0))
         let upper = min(max(lower, range.upperBound), max(tokens.count - 1, 0))
         return tokens[lower...min(upper, lower + limit - 1)].map(\.text).joined(separator: " ")
+    }
+
+    func contentBlocks(in requestedRange: Range<Int>) -> [ReaderContentBlock] {
+        let lowerBound = min(max(0, requestedRange.lowerBound), tokens.count)
+        let upperBound = min(max(lowerBound, requestedRange.upperBound), tokens.count)
+        let target = lowerBound..<upperBound
+        var blocks: [ReaderContentBlock] = []
+
+        for paragraph in paragraphRanges {
+            let lower = max(paragraph.lowerBound, target.lowerBound)
+            let upper = min(paragraph.upperBound, target.upperBound)
+            guard lower < upper else { continue }
+            var cursor = lower
+
+            for image in images where image.anchorWordIndex >= lower && image.anchorWordIndex < upper {
+                let anchor = max(cursor, image.anchorWordIndex)
+                if cursor < anchor {
+                    blocks.append(.text(id: "text-\(cursor)-\(anchor)", range: cursor..<anchor))
+                }
+                blocks.append(.image(image))
+                cursor = anchor
+            }
+            if cursor < upper {
+                blocks.append(.text(id: "text-\(cursor)-\(upper)", range: cursor..<upper))
+            }
+        }
+
+        if upperBound == tokens.count {
+            for image in images where image.anchorWordIndex >= tokens.count {
+                blocks.append(.image(image))
+            }
+        }
+        return blocks
     }
 
     private func flushProgress(keepActive: Bool) {

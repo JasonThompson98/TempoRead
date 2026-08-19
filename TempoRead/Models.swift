@@ -106,6 +106,7 @@ struct ParsedDocument {
     var pageCount: Int?
     var chapters: [ParsedChapter]
     var coverData: Data?
+    var images: [ParsedImage]
 
     init(
         title: String,
@@ -113,7 +114,8 @@ struct ParsedDocument {
         text: String,
         pageCount: Int?,
         chapters: [ParsedChapter] = [],
-        coverData: Data? = nil
+        coverData: Data? = nil,
+        images: [ParsedImage] = []
     ) {
         self.title = title
         self.author = author
@@ -121,12 +123,19 @@ struct ParsedDocument {
         self.pageCount = pageCount
         self.chapters = chapters
         self.coverData = coverData
+        self.images = images
     }
 }
 
 struct ParsedChapter {
     var title: String
     var startWordIndex: Int
+}
+
+struct ParsedImage {
+    var data: Data
+    var altText: String?
+    var anchorWordIndex: Int
 }
 
 struct ReadingToken: Codable, Equatable {
@@ -141,11 +150,37 @@ struct DocumentChapter: Identifiable, Codable, Equatable {
     var startWordIndex: Int
 }
 
+struct DocumentImage: Identifiable, Codable, Equatable {
+    var id: UUID
+    var assetFileName: String
+    var altText: String?
+    var anchorWordIndex: Int
+}
+
+enum ReaderContentBlock: Identifiable, Equatable {
+    case text(id: String, range: Range<Int>)
+    case image(DocumentImage)
+
+    var id: String {
+        switch self {
+        case .text(let id, _): return id
+        case .image(let image): return "image-\(image.id.uuidString)"
+        }
+    }
+}
+
 struct BookDocument: Codable, Equatable {
     var tokens: [ReadingToken]
     var chapters: [DocumentChapter]
+    var images: [DocumentImage]?
 
-    static func build(text: String, parsedChapters: [ParsedChapter] = []) -> BookDocument {
+    var inlineImages: [DocumentImage] { images ?? [] }
+
+    static func build(
+        text: String,
+        parsedChapters: [ParsedChapter] = [],
+        images: [DocumentImage] = []
+    ) -> BookDocument {
         let tokens = TextTools.readingTokens(from: text)
         var chapters = parsedChapters.map {
             DocumentChapter(id: UUID(), title: $0.title, startWordIndex: min(max(0, $0.startWordIndex), max(tokens.count - 1, 0)))
@@ -157,7 +192,7 @@ struct BookDocument: Codable, Equatable {
         if chapters.first?.startWordIndex != 0 {
             chapters.insert(DocumentChapter(id: UUID(), title: "Beginning", startWordIndex: 0), at: 0)
         }
-        return BookDocument(tokens: tokens, chapters: chapters)
+        return BookDocument(tokens: tokens, chapters: chapters, images: images)
     }
 }
 

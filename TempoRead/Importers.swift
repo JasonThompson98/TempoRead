@@ -13,6 +13,17 @@ struct DocumentParser {
     }
 }
 
+struct RichHTMLContent {
+    struct ImageReference {
+        var source: String
+        var altText: String?
+        var anchorWordIndex: Int
+    }
+
+    var text: String
+    var images: [ImageReference]
+}
+
 struct PDFImporter {
     static func parse(url: URL) throws -> ParsedDocument {
         guard let document = PDFDocument(url: url) else { throw ReaderError.unreadablePDF }
@@ -60,6 +71,7 @@ struct EPUBImporter {
 
         var chunks: [String] = []
         var chapters: [ParsedChapter] = []
+        var images: [ParsedImage] = []
         var wordOffset = 0
         let spinePaths = package.spine.compactMap { id in
             package.manifest[id].map { join(basePath: basePath, relative: $0) }
@@ -78,14 +90,32 @@ struct EPUBImporter {
         for path in candidates {
             if let data = try read(path: path, archive: archive),
                let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                let text = TextTools.htmlToText(html)
+                let richContent = TextTools.htmlToRichText(html)
+                let text = richContent.text
                 if !text.isEmpty {
                     let title = TextTools.firstHeading(from: html)
                         ?? "Chapter \(chapters.count + 1)"
                     chapters.append(ParsedChapter(title: title, startWordIndex: wordOffset))
                     chunks.append(text)
-                    wordOffset += TextTools.words(from: text).count
                 }
+                let chapterBasePath = (path as NSString).deletingLastPathComponent
+                for reference in richContent.images {
+                    let imageData: Data?
+                    if reference.source.lowercased().hasPrefix("data:image/") {
+                        imageData = Self.dataImage(from: reference.source)
+                    } else {
+                        let imagePath = join(basePath: chapterBasePath, relative: reference.source)
+                        imageData = try read(path: imagePath, archive: archive)
+                    }
+                    if let imageData {
+                        images.append(ParsedImage(
+                            data: imageData,
+                            altText: reference.altText,
+                            anchorWordIndex: wordOffset + reference.anchorWordIndex
+                        ))
+                    }
+                }
+                wordOffset += TextTools.words(from: text).count
             }
         }
 
@@ -109,7 +139,8 @@ struct EPUBImporter {
             text: text,
             pageCount: nil,
             chapters: chapters,
-            coverData: coverData
+            coverData: coverData,
+            images: images
         )
     }
 
@@ -133,6 +164,14 @@ struct EPUBImporter {
             stack.append(component)
         }
         return stack.joined(separator: "/")
+    }
+
+    private static func dataImage(from source: String) -> Data? {
+        guard let comma = source.firstIndex(of: ",") else { return nil }
+        let metadata = source[..<comma].lowercased()
+        let payload = String(source[source.index(after: comma)...])
+        if metadata.contains(";base64") { return Data(base64Encoded: payload) }
+        return payload.removingPercentEncoding?.data(using: .utf8)
     }
 }
 
@@ -350,6 +389,50 @@ struct TextTools {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func htmlToRichText(_ html: String) -> RichHTMLContent {
+        guard let regex = try? NSRegularExpression(pattern: #"(?is)<(?:img|image)\b[^>]*>"#) else {
+            return RichHTMLContent(text: htmlToText(html), images: [])
+        }
+        let nsHTML = html as NSString
+        let matches = regex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+        var descriptors: [(range: NSRange, marker: String, source: String, altText: String?)] = []
+
+        for (index, match) in matches.enumerated() {
+            let tag = nsHTML.substring(with: match.range)
+            guard let source = htmlAttribute("src", in: tag)
+                    ?? htmlAttribute("xlink:href", in: tag)
+                    ?? htmlAttribute("href", in: tag),
+                  !source.isEmpty else { continue }
+            let alt = htmlAttribute("alt", in: tag) ?? htmlAttribute("title", in: tag)
+            descriptors.append((
+                range: match.range,
+                marker: "\u{E100}\(index)\u{E101}",
+                source: source,
+                altText: alt?.isEmpty == false ? alt : nil
+            ))
+        }
+
+        var markedHTML = html
+        for descriptor in descriptors.reversed() {
+            guard let range = Range(descriptor.range, in: markedHTML) else { continue }
+            markedHTML.replaceSubrange(range, with: descriptor.marker)
+        }
+
+        var text = htmlToText(markedHTML)
+        var references: [RichHTMLContent.ImageReference] = []
+        for descriptor in descriptors {
+            guard let markerRange = text.range(of: descriptor.marker) else { continue }
+            let prefix = String(text[..<markerRange.lowerBound])
+            references.append(RichHTMLContent.ImageReference(
+                source: descriptor.source,
+                altText: descriptor.altText,
+                anchorWordIndex: words(from: prefix).count
+            ))
+            text.replaceSubrange(markerRange, with: "\n\n")
+        }
+        return RichHTMLContent(text: normalize(text), images: references)
+    }
+
     static func htmlToText(_ html: String) -> String {
         var value = html
         value = value.replacingOccurrences(of: "(?is)<(script|style).*?>.*?</\\1>", with: " ", options: .regularExpression)
@@ -441,6 +524,26 @@ struct TextTools {
     private static let emphasisEnd = "\u{E001}"
     private static let emphasisStartCharacter: Character = "\u{E000}"
     private static let emphasisEndCharacter: Character = "\u{E001}"
+
+    private static func htmlAttribute(_ name: String, in tag: String) -> String? {
+        let escapedName = NSRegularExpression.escapedPattern(for: name)
+        let quotedPattern = #"(?i)\b\#(escapedName)\s*=\s*(["'])(.*?)\1"#
+        if let regex = try? NSRegularExpression(pattern: quotedPattern),
+           let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+           match.numberOfRanges > 2,
+           let range = Range(match.range(at: 2), in: tag) {
+            return htmlToText(String(tag[range]))
+        }
+
+        let unquotedPattern = #"(?i)\b\#(escapedName)\s*=\s*([^\s>]+)"#
+        if let regex = try? NSRegularExpression(pattern: unquotedPattern),
+           let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+           match.numberOfRanges > 1,
+           let range = Range(match.range(at: 1), in: tag) {
+            return htmlToText(String(tag[range]))
+        }
+        return nil
+    }
 
     private static func decodeNumericEntities(_ text: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: "&#(x?[0-9A-Fa-f]+);") else { return text }
