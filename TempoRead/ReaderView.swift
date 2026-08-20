@@ -74,6 +74,7 @@ struct ReaderView: View {
         }
         .task { loadEngine() }
         .onChange(of: scenePhase) { _, phase in
+            holder.engine?.setReaderActive(phase == .active)
             if phase != .active { holder.engine?.pause() }
         }
         .onAppear { applyOrientationLock(orientationLock) }
@@ -148,11 +149,7 @@ struct ReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .highPriorityGesture(
-                TapGesture(count: 2).onEnded {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        engine.showControls.toggle()
-                    }
-                }
+                readerTapGesture(engine: engine)
             )
             if engine.showControls {
                 bottomControls(engine: engine)
@@ -183,6 +180,25 @@ struct ReaderView: View {
             ComprehensionSheet(chapter: chapter) { rating in engine.submitCheckpoint(rating: rating) }
                 .interactiveDismissDisabled()
         }
+    }
+
+    private func readerTapGesture(engine: ReaderEngine) -> some Gesture {
+        TapGesture(count: 2)
+            .exclusively(before: TapGesture(count: 1))
+            .onEnded { tap in
+                switch tap {
+                case .first:
+                    if engine.mode == .book {
+                        engine.mode = .guided
+                        storedMode = ReadingMode.guided.rawValue
+                    }
+                    engine.togglePlayback()
+                case .second:
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        engine.showControls.toggle()
+                    }
+                }
+            }
     }
 
     private func topBar(engine: ReaderEngine, book: BookRecord) -> some View {
@@ -754,6 +770,7 @@ private struct TypographyPreview: View {
                 WordWrapLayout(
                     horizontalSpacing: fontSize * 0.24 + wordSpacing,
                     verticalSpacing: lineSpacing,
+                    firstLineIndent: fontSize * 1.5,
                     justified: justified
                 ) {
                     ForEach(paragraphs[paragraphIndex].indices, id: \.self) { tokenIndex in
@@ -990,7 +1007,7 @@ private struct RSVPReaderPane: View {
                 }
                 .frame(height: 180)
                 if engine.showControls {
-                    Text("Tap anywhere to \(engine.isPlaying ? "pause" : "read")")
+                    Text("Double-tap anywhere to \(engine.isPlaying ? "pause" : "read")")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -998,7 +1015,6 @@ private struct RSVPReaderPane: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .onTapGesture { engine.togglePlayback() }
         }
     }
 }
@@ -1032,11 +1048,13 @@ private struct PhraseReaderPane: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .onTapGesture { engine.togglePlayback() }
     }
 }
 
 private struct BookReaderPane: View {
+    @StateObject private var paginationCache = GuidedPaginationCache()
+    @State private var scrollPositionIsDrivingIndex = false
+    @State private var hasPositionedInitialScroll = false
     @EnvironmentObject private var store: LibraryStore
     @ObservedObject var engine: ReaderEngine
     let fontSize: Double
@@ -1055,57 +1073,105 @@ private struct BookReaderPane: View {
     var body: some View {
         let annotations = store.annotations(for: engine.bookID)
         if flow == "pages" {
-            pagedReader(annotations: annotations)
+            GeometryReader { geometry in
+                let pages = paginationCache.pages(
+                    for: engine,
+                    range: 0..<engine.tokens.count,
+                    size: geometry.size,
+                    fontSize: fontSize,
+                    font: font,
+                    boldText: boldText,
+                    margin: margin,
+                    lineSpacing: lineSpacing,
+                    characterSpacing: characterSpacing,
+                    wordSpacing: wordSpacing,
+                    justified: justified,
+                    fastPrefix: fastPrefix
+                )
+                pagedReader(
+                    pages: pages,
+                    annotations: annotations,
+                    imageMaxHeight: min(190, geometry.size.height * 0.32)
+                )
+            }
         } else {
             scrollingReader(annotations: annotations)
         }
     }
 
     private func scrollingReader(annotations: [ReadingAnnotation]) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: lineSpacing * 1.5) {
-                    ForEach(engine.contentBlocks(in: 0..<engine.tokens.count)) { block in
-                        contentBlock(block, annotations: annotations, imageMaxHeight: 320)
-                    }
-                }
-                .padding(.horizontal, margin)
-                .padding(.vertical, 40)
-            }
-            .onAppear { proxy.scrollTo(engine.currentIndex, anchor: .center) }
-            .onChange(of: engine.currentIndex) { _, index in proxy.scrollTo(index, anchor: .center) }
-        }
-    }
-
-    private func pagedReader(annotations: [ReadingAnnotation]) -> some View {
-        let pages = pageRanges
-        return TabView(selection: Binding(
-            get: { min(engine.currentIndex / 160, max(pages.count - 1, 0)) },
-            set: { page in
-                guard pages.indices.contains(page) else { return }
-                engine.navigate(to: pages[page].lowerBound)
-            }
-        )) {
-            ForEach(pages.indices, id: \.self) { page in
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: lineSpacing * 1.5) {
-                        ForEach(engine.contentBlocks(in: pages[page])) { block in
-                            contentBlock(block, annotations: annotations, imageMaxHeight: 300)
+                        ForEach(engine.contentBlocks(in: 0..<engine.tokens.count)) { block in
+                            contentBlock(block, annotations: annotations, imageMaxHeight: 320)
+                                .background {
+                                    GeometryReader { blockGeometry in
+                                        Color.clear.preference(
+                                            key: BookScrollPositionKey.self,
+                                            value: [blockAnchor(block): blockGeometry.frame(in: .named("book-scroll")).midY]
+                                        )
+                                    }
+                                }
                         }
                     }
                     .padding(.horizontal, margin)
-                    .padding(.vertical, 36)
+                    .padding(.vertical, 40)
                 }
+                .coordinateSpace(name: "book-scroll")
+                .onAppear {
+                    proxy.scrollTo(engine.currentIndex, anchor: .center)
+                    DispatchQueue.main.async { hasPositionedInitialScroll = true }
+                }
+                .onChange(of: engine.currentIndex) { _, index in
+                    guard !scrollPositionIsDrivingIndex else { return }
+                    hasPositionedInitialScroll = false
+                    proxy.scrollTo(index, anchor: .center)
+                    DispatchQueue.main.async { hasPositionedInitialScroll = true }
+                }
+                .onPreferenceChange(BookScrollPositionKey.self) { positions in
+                    guard hasPositionedInitialScroll,
+                          let closest = positions.min(by: {
+                              abs($0.value - geometry.size.height / 2) < abs($1.value - geometry.size.height / 2)
+                          })?.key else { return }
+                    scrollPositionIsDrivingIndex = true
+                    engine.trackBookPosition(at: closest)
+                    DispatchQueue.main.async { scrollPositionIsDrivingIndex = false }
+                }
+            }
+        }
+    }
+
+    private func pagedReader(
+        pages: [Range<Int>],
+        annotations: [ReadingAnnotation],
+        imageMaxHeight: CGFloat
+    ) -> some View {
+        TabView(selection: Binding(
+            get: { pageIndex(containing: engine.currentIndex, in: pages) },
+            set: { page in
+                guard pages.indices.contains(page) else { return }
+                engine.trackBookPosition(at: pages[page].lowerBound)
+            }
+        )) {
+            ForEach(pages.indices, id: \.self) { page in
+                VStack(alignment: .leading, spacing: lineSpacing * 1.5) {
+                    ForEach(engine.contentBlocks(in: pages[page])) { block in
+                        contentBlock(block, annotations: annotations, imageMaxHeight: imageMaxHeight)
+                    }
+                }
+                .padding(.horizontal, margin)
+                .padding(.vertical, 24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .tag(page)
             }
         }
         .tabViewStyle(.page(indexDisplayMode: engine.showControls ? .automatic : .never))
     }
 
-    private var pageRanges: [Range<Int>] {
-        stride(from: 0, to: engine.tokens.count, by: 160).map {
-            $0..<min($0 + 160, engine.tokens.count)
-        }
+    private func pageIndex(containing wordIndex: Int, in pages: [Range<Int>]) -> Int {
+        pages.firstIndex(where: { $0.contains(wordIndex) }) ?? max(pages.count - 1, 0)
     }
 
     @ViewBuilder
@@ -1119,6 +1185,7 @@ private struct BookReaderPane: View {
             WordWrapLayout(
                 horizontalSpacing: fontSize * 0.24 + wordSpacing,
                 verticalSpacing: lineSpacing,
+                firstLineIndent: paragraphIndent(for: range),
                 justified: justified
             ) {
                 ForEach(range, id: \.self) { index in
@@ -1128,6 +1195,18 @@ private struct BookReaderPane: View {
             }
         case .image(let image):
             InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
+        }
+    }
+
+    private func paragraphIndent(for range: Range<Int>) -> CGFloat {
+        guard let first = range.first, engine.tokens[first].startsParagraph else { return 0 }
+        return CGFloat(fontSize * 1.5)
+    }
+
+    private func blockAnchor(_ block: ReaderContentBlock) -> Int {
+        switch block {
+        case .text(_, let range): return range.lowerBound
+        case .image(let image): return min(image.anchorWordIndex, max(engine.tokens.count - 1, 0))
         }
     }
 
@@ -1144,7 +1223,6 @@ private struct BookReaderPane: View {
             .foregroundStyle(foreground)
             .padding(.vertical, 1)
             .background(annotationColor(at: index, annotations: annotations))
-            .onTapGesture { engine.navigate(to: index) }
             .onLongPressGesture { annotationIndex = index }
             .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
     }
@@ -1152,6 +1230,14 @@ private struct BookReaderPane: View {
     private func annotationColor(at index: Int, annotations: [ReadingAnnotation]) -> Color {
         annotations.contains { $0.kind != .bookmark && ($0.startWordIndex...$0.endWordIndex).contains(index) }
             ? Color.yellow.opacity(0.28) : Color.clear
+    }
+}
+
+private struct BookScrollPositionKey: PreferenceKey {
+    static let defaultValue: [Int: CGFloat] = [:]
+
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
 
@@ -1217,7 +1303,6 @@ private struct GuidedReaderPane: View {
                 }
             }
             .contentShape(Rectangle())
-            .onTapGesture { engine.togglePlayback() }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 36).onEnded { value in
                     let horizontal = value.translation.width
@@ -1242,6 +1327,7 @@ private struct GuidedReaderPane: View {
             WordWrapLayout(
                 horizontalSpacing: fontSize * 0.24 + wordSpacing,
                 verticalSpacing: lineSpacing,
+                firstLineIndent: paragraphIndent(for: range),
                 justified: justified
             ) {
                 ForEach(range, id: \.self) { index in
@@ -1252,6 +1338,11 @@ private struct GuidedReaderPane: View {
         case .image(let image):
             InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
         }
+    }
+
+    private func paragraphIndent(for range: Range<Int>) -> CGFloat {
+        guard let first = range.first, engine.tokens[first].startsParagraph else { return 0 }
+        return CGFloat(fontSize * 1.5)
     }
 
     private func guidedWord(at index: Int) -> some View {
@@ -1293,6 +1384,7 @@ private final class GuidedPaginationCache: ObservableObject {
 
     func pages(
         for engine: ReaderEngine,
+        range requestedRange: Range<Int>? = nil,
         size: CGSize,
         fontSize: Double,
         font: ReaderFont,
@@ -1304,7 +1396,7 @@ private final class GuidedPaginationCache: ObservableObject {
         justified: Bool,
         fastPrefix: Bool
     ) -> [Range<Int>] {
-        let chapter = engine.currentChapterRange
+        let chapter = requestedRange ?? engine.currentChapterRange
         guard !chapter.isEmpty else { return [] }
         let key = Key(
             chapterLowerBound: chapter.lowerBound,
@@ -1360,6 +1452,7 @@ private final class GuidedPaginationCache: ObservableObject {
         let lineHeight = max(regularFont.lineHeight + lineSpacing + 2, 14)
         let maxLines = max(2, Int(max(60, size.height - 70) / lineHeight))
         let spaceWidth = fontSize * 0.24 + wordSpacing
+        let paragraphIndent = fontSize * 1.5
         let imageHeight = min(190, size.height * 0.32)
         let baseImageLines = max(3, Int(ceil(imageHeight / lineHeight)) + 1)
         var imageLineCosts: [Int: Int] = [:]
@@ -1423,6 +1516,9 @@ private final class GuidedPaginationCache: ObservableObject {
                 line += 1
                 lineWidth = 0
             }
+            if token.startsParagraph, lineWidth == 0 {
+                lineWidth = min(paragraphIndent, availableWidth * 0.3)
+            }
             let leadingSpace = token.attachesToPrevious ? 0 : spaceWidth
             if lineWidth > 0,
                lineWidth + leadingSpace + wordWidth > availableWidth,
@@ -1434,7 +1530,7 @@ private final class GuidedPaginationCache: ObservableObject {
                 pages.append(pageStart..<index)
                 pageStart = index
                 line = 1
-                lineWidth = 0
+                lineWidth = token.startsParagraph ? min(paragraphIndent, availableWidth * 0.3) : 0
             }
             lineWidth += (lineWidth > 0 ? leadingSpace : 0) + wordWidth
         }
@@ -1485,6 +1581,7 @@ private struct AttachesToPreviousLayoutKey: LayoutValueKey {
 private struct WordWrapLayout: Layout {
     let horizontalSpacing: CGFloat
     let verticalSpacing: CGFloat
+    let firstLineIndent: CGFloat
     let justified: Bool
 
     private struct Line {
@@ -1493,6 +1590,7 @@ private struct WordWrapLayout: Layout {
         var spacingsBefore: [CGFloat]
         var naturalWidth: CGFloat
         var height: CGFloat
+        var leadingIndent: CGFloat
     }
 
     func sizeThatFits(
@@ -1521,7 +1619,10 @@ private struct WordWrapLayout: Layout {
 
     private func layout(subviews: Subviews, width: CGFloat) -> (size: CGSize, positions: [CGPoint]) {
         var lines: [Line] = []
-        var current = Line(indices: [], sizes: [], spacingsBefore: [], naturalWidth: 0, height: 0)
+        var current = Line(
+            indices: [], sizes: [], spacingsBefore: [],
+            naturalWidth: firstLineIndent, height: 0, leadingIndent: firstLineIndent
+        )
         for (index, subview) in subviews.enumerated() {
             let size = subview.sizeThatFits(.unspecified)
             let attachesToPrevious = subview[AttachesToPreviousLayoutKey.self]
@@ -1529,7 +1630,10 @@ private struct WordWrapLayout: Layout {
             let proposedWidth = current.naturalWidth + spacingBefore + size.width
             if !current.indices.isEmpty, proposedWidth > width, !attachesToPrevious {
                 lines.append(current)
-                current = Line(indices: [], sizes: [], spacingsBefore: [], naturalWidth: 0, height: 0)
+                current = Line(
+                    indices: [], sizes: [], spacingsBefore: [],
+                    naturalWidth: 0, height: 0, leadingIndent: 0
+                )
                 spacingBefore = 0
             }
             current.naturalWidth += spacingBefore + size.width
@@ -1551,7 +1655,7 @@ private struct WordWrapLayout: Layout {
             let justificationExtra = canJustify && expandableGaps > 0
                 ? max(0, width - line.naturalWidth) / CGFloat(expandableGaps)
                 : 0
-            var x: CGFloat = 0
+            var x = line.leadingIndent
             for offset in line.indices.indices {
                 if offset > 0 {
                     let baseSpacing = line.spacingsBefore[offset]

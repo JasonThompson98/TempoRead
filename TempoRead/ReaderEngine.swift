@@ -4,7 +4,18 @@ import SwiftUI
 @MainActor
 final class ReaderEngine: ObservableObject {
     @Published var mode: ReadingMode = .book {
-        didSet { if mode != oldValue, isPlaying { pause() } }
+        willSet {
+            guard newValue != mode else { return }
+            if isPlaying { pause() }
+            recordCurrentSegment()
+        }
+        didSet {
+            guard mode != oldValue else { return }
+            sessionStartedAt = Date()
+            sessionWords = 0
+            sessionSeconds = 0
+            bookActiveStart = mode == .book && readerIsActive ? Date() : nil
+        }
     }
     @Published var isPlaying = false
     @Published var currentIndex: Int
@@ -30,11 +41,12 @@ final class ReaderEngine: ObservableObject {
     private var unsavedWords = 0
     private var activeStart: Date?
     private var firstPlaybackAt: Date?
-    private let sessionStartedAt = Date()
-    private let sessionStartIndex: Int
+    private var sessionStartedAt = Date()
     private var sessionWords = 0
     private var sessionSeconds = 0.0
-    private var sessionRecorded = false
+    private var sessionFinished = false
+    private var readerIsActive = true
+    private var bookActiveStart: Date? = Date()
     private var backHistory: [Int] = []
     private var forwardHistory: [Int] = []
 
@@ -61,7 +73,6 @@ final class ReaderEngine: ObservableObject {
         self.store = store
         let startingIndex = min(max(0, book.currentWordIndex), max(document.tokens.count - 1, 0))
         self.currentIndex = startingIndex
-        self.sessionStartIndex = startingIndex
         self.wpm = min(max(10, (wpm / 10) * 10), 2000)
         self.pacing = pacing
         self.speedRamping = speedRamping
@@ -187,6 +198,15 @@ final class ReaderEngine: ObservableObject {
         if wasPlaying { play() }
     }
 
+    func trackBookPosition(at index: Int) {
+        guard mode == .book, !tokens.isEmpty else { return }
+        let target = min(max(0, index), tokens.count - 1)
+        guard target != currentIndex else { return }
+        sessionWords += abs(target - currentIndex)
+        currentIndex = target
+        store?.setPosition(bookID: bookID, currentWordIndex: target)
+    }
+
     func navigateBack() {
         guard let target = backHistory.popLast() else { return }
         forwardHistory.append(currentIndex)
@@ -223,24 +243,23 @@ final class ReaderEngine: ObservableObject {
         wpm = min(max(10, (newValue / 10) * 10), 2000)
     }
 
+    func setReaderActive(_ active: Bool) {
+        guard readerIsActive != active else { return }
+        if !active, mode == .book, !sessionFinished {
+            recordCurrentSegment()
+            sessionStartedAt = Date()
+            sessionWords = 0
+            sessionSeconds = 0
+        }
+        readerIsActive = active
+        if active, mode == .book, !sessionFinished { bookActiveStart = Date() }
+    }
+
     func finishSession() {
         pause()
-        guard !sessionRecorded else { return }
-        sessionRecorded = true
-        if mode == .book, sessionSeconds < 1 {
-            sessionSeconds = Date().timeIntervalSince(sessionStartedAt)
-            sessionWords = max(sessionWords, abs(currentIndex - sessionStartIndex))
-            store?.updateProgress(
-                bookID: bookID,
-                currentWordIndex: currentIndex,
-                wordsTraversedDelta: sessionWords,
-                readingSecondsDelta: sessionSeconds
-            )
-        }
-        store?.addSession(ReadingSession(
-            id: UUID(), bookID: bookID, startedAt: sessionStartedAt, endedAt: Date(),
-            wordsRead: sessionWords, readingSeconds: sessionSeconds, mode: mode
-        ))
+        guard !sessionFinished else { return }
+        sessionFinished = true
+        recordCurrentSegment()
     }
 
     func submitCheckpoint(rating: Int) {
@@ -342,6 +361,31 @@ final class ReaderEngine: ObservableObject {
         sessionSeconds += seconds
         unsavedWords = 0
         self.activeStart = keepActive && isPlaying ? Date() : nil
+    }
+
+    private func recordCurrentSegment() {
+        let endedAt = Date()
+        if mode == .book {
+            flushBookReadingTime(at: endedAt)
+            if sessionSeconds >= 1 || sessionWords > 0 {
+                store?.updateProgress(
+                    bookID: bookID,
+                    currentWordIndex: currentIndex,
+                    wordsTraversedDelta: sessionWords,
+                    readingSecondsDelta: sessionSeconds
+                )
+            }
+        }
+        store?.addSession(ReadingSession(
+            id: UUID(), bookID: bookID, startedAt: sessionStartedAt, endedAt: endedAt,
+            wordsRead: sessionWords, readingSeconds: sessionSeconds, mode: mode
+        ))
+    }
+
+    private func flushBookReadingTime(at date: Date = Date()) {
+        guard mode == .book, let bookActiveStart else { return }
+        sessionSeconds += max(0, date.timeIntervalSince(bookActiveStart))
+        self.bookActiveStart = nil
     }
 
     private func delayNanoseconds(for displayedTokens: [ReadingToken]) -> UInt64 {
