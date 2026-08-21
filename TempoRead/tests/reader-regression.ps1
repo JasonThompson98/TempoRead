@@ -43,6 +43,12 @@ Assert-SourceMatch $readerView 'TapGesture\(count: 1\)[\s\S]{0,700}engine\.showC
     'A single tap must toggle the reading-pane controls.'
 Assert-SourceDoesNotMatch $readerView '\.onTapGesture\s*\{\s*engine\.togglePlayback\(\)\s*\}' `
     'Individual panes must not reinterpret a single tap as play/pause.'
+Assert-SourceMatch $readerEngine 'struct ORPAlignedLayout: Layout' `
+    'Word mode must use a layout that anchors the ORP rather than centering the whole word.'
+Assert-SourceMatch $readerEngine 'let pivotCenterX = bounds\.midX' `
+    'The ORP must be aligned to the horizontal center of the reading viewport.'
+Assert-SourceMatch $readerEngine 'firstIndex\(where: \\.isLetterOrNumber\)' `
+    'Surrounding punctuation must not shift the selected ORP within a word.'
 Assert-SourceDoesNotMatch $readerView 'stride\(from: 0, to: engine\.tokens\.count, by: 160\)' `
     'Book page size must not be a fixed 160-word chunk.'
 Assert-SourceMatch $readerView 'BookReaderPane[\s\S]*?GeometryReader[\s\S]*?paginationCache\.pages' `
@@ -85,6 +91,14 @@ Assert-SourceDoesNotMatch $readerView 'rectangle\.compress\.vertical|Hide readin
     'The reading UI must not include a dedicated hide/show-controls button.'
 Assert-SourceMatch $readerEngine 'chapterPagesRemaining' `
     'The reader header must be able to show pages remaining in the current chapter.'
+Assert-SourceMatch $readerView 'engine\.setViewportPages\(pages\)' `
+    'Chapter pages remaining must be derived from the pages fitted to the current viewport.'
+Assert-SourceMatch $readerView 'pageBottomPaddingScale:\s*CGFloat\s*=\s*0\.4' `
+    'Reader page bottom padding must be reduced to 40 percent of its former value.'
+Assert-SourceMatch $readerView '\.statusBarHidden\(true\)' `
+    'The reader must hide the iOS status bar.'
+Assert-SourceMatch $allSwift '(?s)setCategory\([^\n]*(?:\.ambient|mixWithOthers)' `
+    'The app audio session must coexist with music already playing on the device.'
 Assert-SourceMatch $libraryStore 'func resetLifetimeReadingStats\(\)' `
     'The store must support resetting lifetime reading statistics.'
 Assert-SourceMatch $libraryStore 'func resetReadingStats\(for bookID: UUID\)' `

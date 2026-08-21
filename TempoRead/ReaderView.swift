@@ -4,6 +4,8 @@ import UIKit
 import AVFoundation
 import MediaPlayer
 
+private let pageBottomPaddingScale: CGFloat = 0.4
+
 struct ReaderView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
@@ -84,6 +86,7 @@ struct ReaderView: View {
             applyOrientationLock(.system)
         }
         .preferredColorScheme(theme.preferredColorScheme)
+        .statusBarHidden(true)
         .overlay {
             Color.black.opacity(max(0, 1 - readerBrightness) * 0.65)
                 .ignoresSafeArea()
@@ -837,6 +840,7 @@ private final class HardwareVolumeObserverController: UIViewController {
 
     private func startObserving() {
         guard observation == nil else { return }
+        try? audioSession.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
         try? audioSession.setActive(true)
         originalVolume = audioSession.outputVolume
         observation = audioSession.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
@@ -1079,6 +1083,7 @@ private struct BookReaderPane: View {
                     annotations: annotations,
                     imageMaxHeight: min(190, geometry.size.height * 0.32)
                 )
+                .task(id: pages) { engine.setViewportPages(pages) }
             }
         } else {
             scrollingReader(annotations: annotations)
@@ -1087,6 +1092,20 @@ private struct BookReaderPane: View {
 
     private func scrollingReader(annotations: [ReadingAnnotation]) -> some View {
         GeometryReader { geometry in
+            let pages = paginationCache.pages(
+                for: engine,
+                range: 0..<engine.tokens.count,
+                size: geometry.size,
+                fontSize: fontSize,
+                font: font,
+                boldText: boldText,
+                margin: margin,
+                lineSpacing: lineSpacing,
+                characterSpacing: characterSpacing,
+                wordSpacing: wordSpacing,
+                justified: justified,
+                fastPrefix: fastPrefix
+            )
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: lineSpacing * 1.5) {
@@ -1126,12 +1145,13 @@ private struct BookReaderPane: View {
                     DispatchQueue.main.async { scrollPositionIsDrivingIndex = false }
                 }
             }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            relativePageFooter(
-                current: min(engine.currentIndex / 250 + 1, max(1, Int(ceil(Double(engine.tokens.count) / 250.0)))),
-                total: max(1, Int(ceil(Double(engine.tokens.count) / 250.0)))
-            )
+            .overlay(alignment: .bottomTrailing) {
+                relativePageFooter(
+                    current: pageIndex(containing: engine.currentIndex, in: pages) + 1,
+                    total: max(pages.count, 1)
+                )
+            }
+            .task(id: pages) { engine.setViewportPages(pages) }
         }
     }
 
@@ -1156,7 +1176,7 @@ private struct BookReaderPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, margin)
                 .padding(.top, 16)
-                .padding(.bottom, 4)
+                .padding(.bottom, 4 * pageBottomPaddingScale)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .tag(page)
             }
@@ -1311,6 +1331,7 @@ private struct GuidedReaderPane: View {
                     engine.navigate(to: pages[targetPage].lowerBound)
                 }
             )
+            .task(id: pages) { engine.setViewportPages(pages) }
         }
     }
 
@@ -1449,7 +1470,10 @@ private final class GuidedPaginationCache: ObservableObject {
         let emphasizedFont = font.uiFont(size: fontSize, weight: .bold)
         let availableWidth = max(120, size.width - margin * 2)
         let lineHeight = max(regularFont.lineHeight + lineSpacing + 2, 14)
-        let maxLines = max(2, Int(max(60, size.height - 20) / lineHeight))
+        let maxLines = max(
+            2,
+            Int(max(60, size.height - (16 + 4 * pageBottomPaddingScale)) / lineHeight)
+        )
         let spaceWidth = fontSize * 0.24 + wordSpacing
         let paragraphIndent = fontSize * 1.5
         let imageHeight = min(190, size.height * 0.32)

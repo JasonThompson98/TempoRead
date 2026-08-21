@@ -18,6 +18,7 @@ final class ReaderEngine: ObservableObject {
     @Published var currentIndex: Int
     @Published var wpm: Int
     @Published var showControls = true
+    @Published private(set) var viewportPages: [Range<Int>] = []
 
     @Published var pacing: ReaderPacing
     @Published var speedRamping: Bool
@@ -101,7 +102,14 @@ final class ReaderEngine: ObservableObject {
     }
     var chapterPagesRemaining: Int {
         guard chapterRemainingWords > 0 else { return 0 }
-        return Int(ceil(Double(chapterRemainingWords) / 250.0))
+        let chapter = currentChapterRange
+        let viewportCount = viewportPages.filter { page in
+            page.upperBound > currentIndex + 1
+                && page.lowerBound < chapter.upperBound
+                && page.upperBound > chapter.lowerBound
+        }.count
+        guard !viewportPages.isEmpty else { return 0 }
+        return viewportCount
     }
     func chapterTimeRemainingLabel(atWPM readingWPM: Int) -> String {
         guard chapterRemainingWords > 0, readingWPM > 0 else { return "0 min left" }
@@ -136,6 +144,11 @@ final class ReaderEngine: ObservableObject {
     var playbackStep: Int { mode == .phrase ? phraseSize : 1 }
 
     func togglePlayback() { isPlaying ? pause() : play() }
+
+    func setViewportPages(_ pages: [Range<Int>]) {
+        guard viewportPages != pages else { return }
+        viewportPages = pages
+    }
 
     func play() {
         guard mode.isSpeedReading, !tokens.isEmpty, !isPlaying else { return }
@@ -482,27 +495,34 @@ struct ORPWord: View {
     let italic: Bool
 
     private var pivot: Int {
-        let chars = Array(word)
-        guard !chars.isEmpty else { return 0 }
-        switch chars.count {
-        case 0...1: return 0
-        case 2...5: return 1
-        case 6...9: return 2
-        case 10...13: return 3
-        default: return min(4, chars.count - 1)
+        let characters = Array(word)
+        guard let firstLexicalIndex = characters.firstIndex(where: \.isLetterOrNumber) else { return 0 }
+        let lexicalIndices = characters.indices.filter { characters[$0].isLetterOrNumber }
+        let lexicalPivot: Int
+        switch lexicalIndices.count {
+        case 0...1: lexicalPivot = 0
+        case 2...5: lexicalPivot = 1
+        case 6...9: lexicalPivot = 2
+        case 10...13: lexicalPivot = 3
+        default: lexicalPivot = 4
         }
+        return lexicalIndices.indices.contains(lexicalPivot)
+            ? lexicalIndices[lexicalPivot]
+            : firstLexicalIndex
     }
 
     var body: some View {
         let characters = Array(word)
-        HStack(spacing: characterSpacing) {
+        ORPAlignedLayout(pivot: pivot, characterSpacing: characterSpacing) {
             ForEach(characters.indices, id: \.self) { index in
                 character(characters[index], at: index)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.1)
             }
         }
         .monospacedDigit()
-        .lineLimit(1)
-        .minimumScaleFactor(0.45)
+        .clipped()
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(word)
     }
 
@@ -512,5 +532,61 @@ struct ORPWord: View {
         if italic { text = text.italic() }
         if index == pivot { text = text.foregroundColor(.accentColor) }
         return text
+    }
+}
+
+struct ORPAlignedLayout: Layout {
+    let pivot: Int
+    let characterSpacing: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let naturalWidth = sizes.reduce(0) { $0 + $1.width }
+            + characterSpacing * CGFloat(max(0, subviews.count - 1))
+        let naturalHeight = sizes.map(\.height).max() ?? 0
+        return CGSize(
+            width: proposal.width ?? naturalWidth,
+            height: min(proposal.height ?? naturalHeight, naturalHeight)
+        )
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard !subviews.isEmpty else { return }
+        let safePivot = min(max(0, pivot), subviews.count - 1)
+        let naturalSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let naturalSpacing = characterSpacing * CGFloat(max(0, subviews.count - 1))
+        let naturalWidth = naturalSizes.reduce(0) { $0 + $1.width } + naturalSpacing
+        let scale = naturalWidth > 0 ? min(1, bounds.width / naturalWidth) : 1
+        let spacing = characterSpacing * scale
+        let widths = naturalSizes.map { $0.width * scale }
+        let heights = naturalSizes.map { $0.height * scale }
+        let prefixWidth = widths[..<safePivot].reduce(0, +) + spacing * CGFloat(safePivot)
+        let pivotCenterX = bounds.midX
+        var x = pivotCenterX - prefixWidth - widths[safePivot] / 2
+
+        for index in subviews.indices {
+            let childProposal = ProposedViewSize(width: widths[index], height: heights[index])
+            subviews[index].place(
+                at: CGPoint(x: x, y: bounds.midY),
+                anchor: .leading,
+                proposal: childProposal
+            )
+            x += widths[index] + spacing
+        }
+    }
+}
+
+private extension Character {
+    var isLetterOrNumber: Bool {
+        unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
     }
 }
