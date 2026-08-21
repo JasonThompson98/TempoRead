@@ -4,8 +4,6 @@ import UIKit
 import AVFoundation
 import MediaPlayer
 
-private let pageBottomPaddingScale: CGFloat = 0.4
-
 struct ReaderView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
@@ -17,6 +15,7 @@ struct ReaderView: View {
     @AppStorage("readerTheme") private var themeName = ReaderTheme.system.rawValue
     @AppStorage("readerFont") private var fontName = ReaderFont.fast.rawValue
     @AppStorage("readerMargin") private var readerMargin = 20.0
+    @AppStorage("readerBottomPadding") private var readerBottomPadding = 2.0
     @AppStorage("readerLineSpacing") private var readerLineSpacing = 8.0
     @AppStorage("readerCharacterSpacing") private var readerCharacterSpacing = 0.0
     @AppStorage("readerWordSpacing") private var readerWordSpacing = 2.0
@@ -105,6 +104,7 @@ struct ReaderView: View {
                         font: readerFont,
                         boldText: readerBoldText,
                         margin: readerMargin,
+                        bottomPadding: readerBottomPadding,
                         lineSpacing: readerLineSpacing,
                         characterSpacing: readerCharacterSpacing,
                         wordSpacing: readerWordSpacing,
@@ -137,6 +137,7 @@ struct ReaderView: View {
                         font: readerFont,
                         boldText: readerBoldText,
                         margin: readerMargin,
+                        bottomPadding: readerBottomPadding,
                         lineSpacing: readerLineSpacing,
                         characterSpacing: readerCharacterSpacing,
                         wordSpacing: readerWordSpacing,
@@ -405,6 +406,11 @@ struct ReaderView: View {
                         Slider(value: $readerMargin, in: 8...42, step: 1)
                     }
                     VStack(alignment: .leading) {
+                        LabeledContent("Bottom padding", value: "\(Int(readerBottomPadding)) px")
+                            .font(.caption)
+                        Slider(value: $readerBottomPadding, in: 0...150, step: 1)
+                    }
+                    VStack(alignment: .leading) {
                         Text("Line spacing").font(.caption).foregroundStyle(.secondary)
                         Slider(value: $readerLineSpacing, in: 2...18, step: 1)
                     }
@@ -544,6 +550,7 @@ struct ReaderView: View {
         rsvpFontSize = 58
         guidedFontSize = 24
         readerMargin = 20
+        readerBottomPadding = 2
         readerLineSpacing = 8
         readerCharacterSpacing = 0
         readerWordSpacing = 2
@@ -1051,6 +1058,7 @@ private struct BookReaderPane: View {
     let font: ReaderFont
     let boldText: Bool
     let margin: Double
+    let bottomPadding: Double
     let lineSpacing: Double
     let characterSpacing: Double
     let wordSpacing: Double
@@ -1072,6 +1080,7 @@ private struct BookReaderPane: View {
                     font: font,
                     boldText: boldText,
                     margin: margin,
+                    bottomPadding: bottomPadding,
                     lineSpacing: lineSpacing,
                     characterSpacing: characterSpacing,
                     wordSpacing: wordSpacing,
@@ -1100,6 +1109,7 @@ private struct BookReaderPane: View {
                 font: font,
                 boldText: boldText,
                 margin: margin,
+                bottomPadding: bottomPadding,
                 lineSpacing: lineSpacing,
                 characterSpacing: characterSpacing,
                 wordSpacing: wordSpacing,
@@ -1122,7 +1132,8 @@ private struct BookReaderPane: View {
                         }
                     }
                     .padding(.horizontal, margin)
-                    .padding(.vertical, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, bottomPadding)
                 }
                 .coordinateSpace(name: "book-scroll")
                 .onAppear {
@@ -1176,7 +1187,7 @@ private struct BookReaderPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, margin)
                 .padding(.top, 16)
-                .padding(.bottom, 4 * pageBottomPaddingScale)
+                .padding(.bottom, bottomPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .tag(page)
             }
@@ -1278,6 +1289,7 @@ private struct GuidedReaderPane: View {
     let font: ReaderFont
     let boldText: Bool
     let margin: Double
+    let bottomPadding: Double
     let lineSpacing: Double
     let characterSpacing: Double
     let wordSpacing: Double
@@ -1294,6 +1306,7 @@ private struct GuidedReaderPane: View {
                 font: font,
                 boldText: boldText,
                 margin: margin,
+                bottomPadding: bottomPadding,
                 lineSpacing: lineSpacing,
                 characterSpacing: characterSpacing,
                 wordSpacing: wordSpacing,
@@ -1315,6 +1328,7 @@ private struct GuidedReaderPane: View {
                 }
                 .padding(.horizontal, margin)
                 .padding(.top, 16)
+                .padding(.bottom, bottomPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .id("\(engine.currentChapterRange.lowerBound)-\(page)")
 
@@ -1393,6 +1407,7 @@ private final class GuidedPaginationCache: ObservableObject {
         let fontName: String
         let boldText: Bool
         let margin: Int
+        let bottomPadding: Int
         let lineSpacing: Int
         let characterSpacing: Int
         let wordSpacing: Int
@@ -1410,6 +1425,7 @@ private final class GuidedPaginationCache: ObservableObject {
         font: ReaderFont,
         boldText: Bool,
         margin: Double,
+        bottomPadding: Double,
         lineSpacing: Double,
         characterSpacing: Double,
         wordSpacing: Double,
@@ -1427,6 +1443,7 @@ private final class GuidedPaginationCache: ObservableObject {
             fontName: font.rawValue,
             boldText: boldText,
             margin: Int((margin * 10).rounded()),
+            bottomPadding: Int(bottomPadding.rounded()),
             lineSpacing: Int((lineSpacing * 10).rounded()),
             characterSpacing: Int((characterSpacing * 100).rounded()),
             wordSpacing: Int((wordSpacing * 10).rounded()),
@@ -1444,6 +1461,7 @@ private final class GuidedPaginationCache: ObservableObject {
             font: font,
             boldText: boldText,
             margin: CGFloat(margin),
+            bottomPadding: CGFloat(bottomPadding),
             lineSpacing: CGFloat(lineSpacing),
             characterSpacing: CGFloat(characterSpacing),
             wordSpacing: CGFloat(wordSpacing),
@@ -1461,6 +1479,7 @@ private final class GuidedPaginationCache: ObservableObject {
         font: ReaderFont,
         boldText: Bool,
         margin: CGFloat,
+        bottomPadding: CGFloat,
         lineSpacing: CGFloat,
         characterSpacing: CGFloat,
         wordSpacing: CGFloat,
@@ -1471,8 +1490,8 @@ private final class GuidedPaginationCache: ObservableObject {
         let availableWidth = max(120, size.width - margin * 2)
         let lineHeight = max(regularFont.lineHeight + lineSpacing + 2, 14)
         let maxLines = max(
-            2,
-            Int(max(60, size.height - (16 + 4 * pageBottomPaddingScale)) / lineHeight)
+            1,
+            Int(max(lineHeight, size.height - 16 - bottomPadding) / lineHeight)
         )
         let spaceWidth = fontSize * 0.24 + wordSpacing
         let paragraphIndent = fontSize * 1.5

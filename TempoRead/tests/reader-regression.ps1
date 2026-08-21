@@ -93,8 +93,14 @@ Assert-SourceMatch $readerEngine 'chapterPagesRemaining' `
     'The reader header must be able to show pages remaining in the current chapter.'
 Assert-SourceMatch $readerView 'engine\.setViewportPages\(pages\)' `
     'Chapter pages remaining must be derived from the pages fitted to the current viewport.'
-Assert-SourceMatch $readerView 'pageBottomPaddingScale:\s*CGFloat\s*=\s*0\.4' `
-    'Reader page bottom padding must be reduced to 40 percent of its former value.'
+Assert-SourceMatch $readerView '@AppStorage\("readerBottomPadding"\)[^\n]*readerBottomPadding' `
+    'Reader bottom padding must be persisted as an appearance setting.'
+Assert-SourceMatch $readerView 'Slider\(value: \$readerBottomPadding, in: 0\.\.\.150, step: 1\)' `
+    'Reader bottom padding must be adjustable from 0 through 150 pixels.'
+Assert-SourceMatch $readerView 'let bottomPadding: Int' `
+    'Viewport pagination must cache separately for each bottom-padding value.'
+Assert-SourceMatch $readerView 'size\.height - 16 - bottomPadding' `
+    'Viewport page capacity must be recalculated from the selected bottom padding.'
 Assert-SourceMatch $readerView '\.statusBarHidden\(true\)' `
     'The reader must hide the iOS status bar.'
 Assert-SourceMatch $allSwift '(?s)setCategory\([^\n]*(?:\.ambient|mixWithOthers)' `
