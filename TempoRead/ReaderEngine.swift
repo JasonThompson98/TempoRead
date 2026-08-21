@@ -18,11 +18,9 @@ final class ReaderEngine: ObservableObject {
     @Published var currentIndex: Int
     @Published var wpm: Int
     @Published var showControls = true
-    @Published var pendingCheckpoint: DocumentChapter?
 
     @Published var pacing: ReaderPacing
     @Published var speedRamping: Bool
-    @Published var comprehensionCheckpoints: Bool
     @Published var phraseSize: Int
 
     let bookID: UUID
@@ -56,7 +54,6 @@ final class ReaderEngine: ObservableObject {
         wpm: Int,
         pacing: ReaderPacing = .recommended,
         speedRamping: Bool = false,
-        comprehensionCheckpoints: Bool = false,
         phraseSize: Int = 3
     ) {
         self.bookID = book.id
@@ -75,7 +72,6 @@ final class ReaderEngine: ObservableObject {
         self.wpm = min(max(10, (wpm / 10) * 10), 2000)
         self.pacing = pacing
         self.speedRamping = speedRamping
-        self.comprehensionCheckpoints = comprehensionCheckpoints
         self.phraseSize = min(max(2, phraseSize), 5)
         let chapter = chapterIdentity(at: startingIndex)
         self.sessionChapterStartWordIndex = chapter.startWordIndex
@@ -99,18 +95,17 @@ final class ReaderEngine: ObservableObject {
         }
         return chapterRanges[chapterIndex]
     }
-    var chapterProgress: Double {
+    private var chapterRemainingWords: Int {
         let range = currentChapterRange
-        guard !range.isEmpty else { return 0 }
-        return min(1, Double(currentIndex - range.lowerBound + 1) / Double(range.count))
+        return max(0, range.upperBound - max(range.lowerBound, currentIndex + 1))
     }
-    var chapterProgressPercent: Int { Int((chapterProgress * 100).rounded()) }
-    var chapterTimeRemainingLabel: String {
-        let range = currentChapterRange
-        guard !range.isEmpty, wpm > 0 else { return "0 min left" }
-        let unreadWords = max(0, range.upperBound - max(range.lowerBound, currentIndex + 1))
-        guard unreadWords > 0 else { return "0 min left" }
-        let seconds = Int(ceil(Double(unreadWords) / Double(wpm) * 60))
+    var chapterPagesRemaining: Int {
+        guard chapterRemainingWords > 0 else { return 0 }
+        return Int(ceil(Double(chapterRemainingWords) / 250.0))
+    }
+    func chapterTimeRemainingLabel(atWPM readingWPM: Int) -> String {
+        guard chapterRemainingWords > 0, readingWPM > 0 else { return "0 min left" }
+        let seconds = Int(ceil(Double(chapterRemainingWords) / Double(readingWPM) * 60))
         if seconds < 60 { return "<1 min left" }
         return "\(Int(ceil(Double(seconds) / 60))) min left"
     }
@@ -167,18 +162,6 @@ final class ReaderEngine: ObservableObject {
                 }
                 let nextIndex = min(self.tokens.count - 1, self.currentIndex + self.playbackStep)
                 let traversed = nextIndex - self.currentIndex
-                if self.comprehensionCheckpoints,
-                   let checkpoint = self.chapters.first(where: {
-                       $0.startWordIndex > self.currentIndex && $0.startWordIndex <= nextIndex
-                   }) {
-                    let wordsToCheckpoint = checkpoint.startWordIndex - self.currentIndex
-                    self.currentIndex = checkpoint.startWordIndex
-                    self.unsavedWords += wordsToCheckpoint
-                    self.pause()
-                    self.splitSessionAtChapterBoundaryIfNeeded()
-                    self.pendingCheckpoint = checkpoint
-                    break
-                }
                 self.currentIndex = nextIndex
                 self.unsavedWords += traversed
                 self.splitSessionAtChapterBoundaryIfNeeded()
@@ -250,20 +233,12 @@ final class ReaderEngine: ObservableObject {
         if wasPlaying { play() }
     }
 
-    func seekWithinCurrentChapter(to fraction: Double) {
-        let range = currentChapterRange
-        guard !range.isEmpty else { return }
-        let wasPlaying = isPlaying
-        if wasPlaying { pause() }
-        let offset = Int((Double(max(range.count - 1, 0)) * min(max(fraction, 0), 1)).rounded())
-        currentIndex = range.lowerBound + offset
-        splitSessionAtChapterBoundaryIfNeeded()
-        store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
-        if wasPlaying { play() }
-    }
-
     func changeWPM(_ newValue: Int) {
         wpm = min(max(10, (newValue / 10) * 10), 2000)
+    }
+
+    func resetCurrentSessionStats() {
+        resetCurrentSegment()
     }
 
     func setReaderActive(_ active: Bool) {
@@ -284,12 +259,6 @@ final class ReaderEngine: ObservableObject {
         guard !sessionFinished else { return }
         sessionFinished = true
         recordCurrentSegment()
-    }
-
-    func submitCheckpoint(rating: Int) {
-        guard pendingCheckpoint != nil else { return }
-        store?.addComprehensionCheck(bookID: bookID, wordIndex: currentIndex, rating: rating)
-        pendingCheckpoint = nil
     }
 
     func sentenceRange(containing index: Int) -> ClosedRange<Int> {

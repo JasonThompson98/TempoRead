@@ -4,6 +4,10 @@ $readerView = Get-Content -Raw (Join-Path $PSScriptRoot '..\ReaderView.swift')
 $readerEngine = Get-Content -Raw (Join-Path $PSScriptRoot '..\ReaderEngine.swift')
 $models = Get-Content -Raw (Join-Path $PSScriptRoot '..\Models.swift')
 $libraryStore = Get-Content -Raw (Join-Path $PSScriptRoot '..\LibraryStore.swift')
+$statsView = Get-Content -Raw (Join-Path $PSScriptRoot '..\StatsView.swift')
+$allSwift = (Get-ChildItem (Join-Path $PSScriptRoot '..') -Filter '*.swift' | ForEach-Object {
+    Get-Content -Raw $_.FullName
+}) -join "`n"
 
 $failures = [System.Collections.Generic.List[string]]::new()
 
@@ -69,8 +73,28 @@ Assert-SourceMatch $readerEngine 'chapterStartWordIndex: sessionChapterStartWord
     'Every newly saved session must include its chapter identity.'
 Assert-SourceMatch $libraryStore 'func chapterMetrics\(for bookID: UUID' `
     'Saved sessions must be aggregatable per book and chapter.'
-Assert-SourceMatch $readerView 'WPM[\s\S]{0,160}min left' `
-    'Book mode must show words per minute and anticipated minutes remaining together.'
+Assert-SourceMatch $readerView 'WPM' `
+    'Book mode must show words per minute.'
+Assert-SourceMatch $readerView 'chapterTimeRemainingLabel\(atWPM:' `
+    'The reader header must show anticipated chapter reading time.'
+Assert-SourceMatch $readerView 'private func readerChrome\(' `
+    'Reader controls must overlay the reading viewport instead of resizing it.'
+Assert-SourceMatch $readerView 'private func relativePageFooter\(' `
+    'The relative page number must be rendered as a persistent footer overlay.'
+Assert-SourceDoesNotMatch $readerView 'rectangle\.compress\.vertical|Hide reading controls|Show reading controls' `
+    'The reading UI must not include a dedicated hide/show-controls button.'
+Assert-SourceMatch $readerEngine 'chapterPagesRemaining' `
+    'The reader header must be able to show pages remaining in the current chapter.'
+Assert-SourceMatch $libraryStore 'func resetLifetimeReadingStats\(\)' `
+    'The store must support resetting lifetime reading statistics.'
+Assert-SourceMatch $libraryStore 'func resetReadingStats\(for bookID: UUID\)' `
+    'The store must support resetting statistics for one book.'
+Assert-SourceMatch $statsView 'Reset lifetime statistics' `
+    'The lifetime statistics reset must be exposed in the statistics UI.'
+Assert-SourceDoesNotMatch $allSwift '(?i)comprehension' `
+    'All comprehension features and concepts must be removed.'
+Assert-SourceDoesNotMatch $allSwift 'Read at the pace your attention can handle' `
+    'The library landing-page subtext must be removed.'
 
 if ($failures.Count -gt 0) {
     $failures | ForEach-Object { Write-Error $_ -ErrorAction Continue }

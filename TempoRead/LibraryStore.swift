@@ -22,7 +22,7 @@ final class LibraryStore: ObservableObject {
             totalWords: books.reduce(0) { $0 + $1.totalWordsTraversed },
             totalSeconds: books.reduce(0) { $0 + $1.readingSeconds },
             pagesRead: books.reduce(0) { $0 + $1.pagesRead },
-            booksStarted: books.filter { $0.lastReadAt != nil }.count
+            booksStarted: Set(activity.sessions.map(\.bookID)).count
         )
     }
 
@@ -83,6 +83,25 @@ final class LibraryStore: ObservableObject {
         return totals.values.sorted { $0.chapterStartWordIndex < $1.chapterStartWordIndex }
     }
 
+    func resetReadingStats(for bookID: UUID) {
+        guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
+        books[index].totalWordsTraversed = 0
+        books[index].readingSeconds = 0
+        activity.sessions.removeAll { $0.bookID == bookID }
+        saveActivity()
+        save()
+    }
+
+    func resetLifetimeReadingStats() {
+        for index in books.indices {
+            books[index].totalWordsTraversed = 0
+            books[index].readingSeconds = 0
+        }
+        activity.sessions.removeAll()
+        saveActivity()
+        save()
+    }
+
     func addAnnotation(
         bookID: UUID,
         kind: AnnotationKind,
@@ -107,14 +126,6 @@ final class LibraryStore: ObservableObject {
     func addSession(_ session: ReadingSession) {
         guard session.readingSeconds >= 1 || session.wordsRead > 0 else { return }
         activity.sessions.append(session)
-        saveActivity()
-    }
-
-    func addComprehensionCheck(bookID: UUID, wordIndex: Int, rating: Int) {
-        activity.comprehensionChecks.append(ComprehensionCheck(
-            id: UUID(), bookID: bookID, wordIndex: wordIndex,
-            rating: min(max(rating, 1), 5), createdAt: Date()
-        ))
         saveActivity()
     }
 
@@ -314,7 +325,6 @@ final class LibraryStore: ObservableObject {
         inlineImageCache = inlineImageCache.filter { !$0.key.hasPrefix("\(book.id.uuidString)/") }
         activity.annotations.removeAll { $0.bookID == book.id }
         activity.sessions.removeAll { $0.bookID == book.id }
-        activity.comprehensionChecks.removeAll { $0.bookID == book.id }
         let sourceBase = sourcesDirectory.appendingPathComponent(book.id.uuidString)
         if let files = try? fileManager.contentsOfDirectory(at: sourcesDirectory, includingPropertiesForKeys: nil) {
             for url in files where url.deletingPathExtension().lastPathComponent == sourceBase.lastPathComponent {

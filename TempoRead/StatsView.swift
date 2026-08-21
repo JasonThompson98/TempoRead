@@ -6,16 +6,12 @@ struct StatsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("dailyReadingGoalMinutes") private var dailyGoalMinutes = 15
     @AppStorage("yearlyBookGoal") private var yearlyBookGoal = 12
+    @State private var showLifetimeResetConfirmation = false
 
     private var todayMinutes: Double { store.readingSeconds(on: Date()) / 60 }
     private var timeSaved: Double {
         let baselineSeconds = Double(store.aggregateMetrics.totalWords) / 250 * 60
         return max(0, baselineSeconds - store.aggregateMetrics.totalSeconds)
-    }
-    private var comprehensionAverage: Double {
-        let checks = store.activity.comprehensionChecks
-        guard !checks.isEmpty else { return 0 }
-        return Double(checks.reduce(0) { $0 + $1.rating }) / Double(checks.count)
     }
     private var finishedThisYear: Int {
         let calendar = Calendar.current
@@ -60,7 +56,6 @@ struct StatsView: View {
                     MetricCard(title: "Pages read", value: Int(m.pagesRead.rounded(.down)).formatted(), systemImage: "book.pages")
                     MetricCard(title: "Reading time", value: m.totalSeconds.shortDuration, systemImage: "clock")
                     MetricCard(title: "Time saved vs 250 WPM", value: timeSaved.shortDuration, systemImage: "hourglass.bottomhalf.filled")
-                    MetricCard(title: "Comprehension", value: comprehensionAverage > 0 ? String(format: "%.1f / 5", comprehensionAverage) : "—", systemImage: "brain.head.profile")
                 }
                 .padding()
 
@@ -145,7 +140,30 @@ struct StatsView: View {
             }
             .navigationTitle("Reading stats")
             .navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog(
+                "Reset lifetime statistics?",
+                isPresented: $showLifetimeResetConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Reset lifetime statistics", role: .destructive) {
+                    store.resetLifetimeReadingStats()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Reading positions, books, highlights, and notes will be kept.")
+            }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button(role: .destructive) {
+                            showLifetimeResetConfirmation = true
+                        } label: {
+                            Label("Reset lifetime statistics", systemImage: "arrow.counterclockwise")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }

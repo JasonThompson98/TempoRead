@@ -161,12 +161,8 @@ struct LibraryView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("TempoRead")
-                .font(.system(size: 36, weight: .bold, design: .rounded))
-            Text("Read at the pace your attention can handle.")
-                .foregroundStyle(.secondary)
-        }
+        Text("TempoRead")
+            .font(.system(size: 36, weight: .bold, design: .rounded))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 8)
     }

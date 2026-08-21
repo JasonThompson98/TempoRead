@@ -33,7 +33,6 @@ struct ReaderView: View {
     @AppStorage("longWordPauseMultiplier") private var longWordPauseMultiplier = ReaderPacing.recommended.longWordMultiplier
     @AppStorage("imagePauseSeconds") private var imagePauseSeconds = ReaderPacing.recommended.imagePauseSeconds
     @AppStorage("speedRamping") private var speedRamping = false
-    @AppStorage("comprehensionCheckpoints") private var comprehensionCheckpoints = false
     @AppStorage("phraseSize") private var phraseSize = 3
 
     let bookID: UUID
@@ -44,6 +43,7 @@ struct ReaderView: View {
     @State private var showAppearance = false
     @State private var annotationIndex: Int?
     @State private var loadError: String?
+    @State private var showBookStatsResetConfirmation = false
 
     private var theme: ReaderTheme { ReaderTheme(rawValue: themeName) ?? .system }
     private var readerFont: ReaderFont { ReaderFont(rawValue: fontName) ?? .fast }
@@ -93,10 +93,7 @@ struct ReaderView: View {
 
     @ViewBuilder
     private func reader(engine: ReaderEngine, book: BookRecord) -> some View {
-        VStack(spacing: 0) {
-            if engine.showControls {
-                topBar(engine: engine, book: book)
-            }
+        ZStack {
             Group {
                 if engine.mode == .book {
                     BookReaderPane(
@@ -152,7 +149,9 @@ struct ReaderView: View {
                 readerTapGesture(engine: engine)
             )
             if engine.showControls {
-                bottomControls(engine: engine, book: book)
+                readerChrome(engine: engine, book: book)
+                    .transition(.opacity)
+                    .zIndex(2)
             }
         }
         .environmentObject(engine)
@@ -173,13 +172,15 @@ struct ReaderView: View {
         )) {
             if let index = annotationIndex { AnnotationSheet(engine: engine, wordIndex: index) }
         }
-        .sheet(item: Binding(
-            get: { engine.pendingCheckpoint },
-            set: { if $0 == nil { engine.pendingCheckpoint = nil } }
-        )) { chapter in
-            ComprehensionSheet(chapter: chapter) { rating in engine.submitCheckpoint(rating: rating) }
-                .interactiveDismissDisabled()
+    }
+
+    private func readerChrome(engine: ReaderEngine, book: BookRecord) -> some View {
+        VStack(spacing: 0) {
+            topBar(engine: engine, book: book)
+            Spacer(minLength: 0)
+            bottomControls(engine: engine, book: book)
         }
+        .allowsHitTesting(true)
     }
 
     private func readerTapGesture(engine: ReaderEngine) -> some Gesture {
@@ -202,7 +203,11 @@ struct ReaderView: View {
     }
 
     private func topBar(engine: ReaderEngine, book: BookRecord) -> some View {
-        HStack(spacing: 12) {
+        let collectedWPM = engine.mode == .book ? effectiveBookWPM(book: book, engine: engine) : engine.wpm
+        let chapterWPM = collectedWPM > 0 ? collectedWPM : engine.wpm
+        let pages = engine.chapterPagesRemaining
+        let pageLabel = "\(pages) \(pages == 1 ? "page" : "pages")"
+        return HStack(spacing: 10) {
             Button {
                 closeReader(engine)
             } label: {
@@ -213,26 +218,19 @@ struct ReaderView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(book.title).font(.headline).lineLimit(1)
-                Text(engine.currentChapter?.title ?? "\(book.progressPercent)% • \(engine.estimatedMinutesRemaining) min left")
+                Text("\(engine.currentChapter?.title ?? "Reading") • \(pageLabel) • \(engine.chapterTimeRemainingLabel(atWPM: chapterWPM))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer()
-            Button { engine.showControls.toggle() } label: {
-                Image(systemName: engine.showControls ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
-                    .frame(width: 30, height: 36)
-            }
-            .accessibilityLabel(engine.showControls ? "Hide reading controls" : "Show reading controls")
-            Button { engine.navigateBack() } label: {
-                Image(systemName: "arrow.uturn.backward")
-                    .frame(width: 32, height: 36)
-            }
-            .disabled(!engine.canNavigateBack)
             Button { showNavigation = true } label: {
                 Image(systemName: "list.bullet")
                     .frame(width: 32, height: 36)
             }
             Menu {
+                Button { engine.navigateBack() } label: { Label("Go Back", systemImage: "arrow.uturn.backward") }
+                    .disabled(!engine.canNavigateBack)
                 Button { engine.navigateForward() } label: { Label("Return Forward", systemImage: "arrow.uturn.forward") }
                     .disabled(!engine.canNavigateForward)
                 Button { addBookmark(engine: engine) } label: { Label("Add Bookmark", systemImage: "bookmark") }
@@ -243,8 +241,9 @@ struct ReaderView: View {
                     .frame(width: 32, height: 36)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
     }
 
     private func closeReader(_ engine: ReaderEngine) {
@@ -254,21 +253,7 @@ struct ReaderView: View {
     }
 
     private func bottomControls(engine: ReaderEngine, book: BookRecord) -> some View {
-        VStack(spacing: 13) {
-            HStack(spacing: 12) {
-                Text("\(engine.chapterProgressPercent)% • \(engine.chapterTimeRemainingLabel)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: true, vertical: false)
-                Slider(value: Binding(
-                    get: { engine.chapterProgress },
-                    set: { engine.seekWithinCurrentChapter(to: $0) }
-                ), in: 0...1)
-                Text("Chapter")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
+        VStack(spacing: 8) {
             Picker("Mode", selection: $holder.modeBinding) {
                 ForEach(ReadingMode.allCases) { mode in Text(mode.shortLabel).tag(mode) }
             }
@@ -276,99 +261,52 @@ struct ReaderView: View {
             .onChange(of: holder.modeBinding) { _, mode in storedMode = mode.rawValue }
 
             if engine.mode.isSpeedReading {
-                HStack(spacing: 18) {
-                Button { engine.jump(by: -25) } label: {
-                    Image(systemName: "gobackward")
-                        .font(.title3)
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Back 25 words")
-
-                Button { engine.togglePlayback() } label: {
-                    Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 27, weight: .bold))
-                        .frame(width: 66, height: 66)
-                        .background(.tint, in: Circle())
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                }
-
-                Button { engine.jump(by: 25) } label: {
-                    Image(systemName: "goforward")
-                        .font(.title3)
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Forward 25 words")
-                }
-
-                HStack(spacing: 8) {
-                Button { changeWPM(engine, by: -10) } label: {
-                    Image(systemName: "minus")
-                        .frame(width: 38, height: 38)
-                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Decrease speed by 10 words per minute")
-
-                Button { showSpeed = true } label: {
-                    HStack(spacing: 4) {
-                        Text("\(engine.wpm)").font(.headline.monospacedDigit())
-                        Text("WPM").font(.caption2)
+                HStack(spacing: 12) {
+                    Button { engine.jump(by: -25) } label: {
+                        Image(systemName: "gobackward").frame(width: 36, height: 36)
                     }
-                    .frame(width: 82, height: 38)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("Opens the precise speed and text size controls")
+                    .accessibilityLabel("Back 25 words")
 
-                Button { changeWPM(engine, by: 10) } label: {
-                    Image(systemName: "plus")
-                        .frame(width: 38, height: 38)
-                        .background(.tint, in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Increase speed by 10 words per minute")
+                    Button { engine.togglePlayback() } label: {
+                        Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
+                            .frame(width: 44, height: 44)
+                            .background(.tint, in: Circle())
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                    }
 
-                Spacer(minLength: 6)
+                    Button { engine.jump(by: 25) } label: {
+                        Image(systemName: "goforward").frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("Forward 25 words")
 
-                Button { changeTextSize(for: engine.mode, by: -2) } label: {
-                    Text("A").font(.caption)
-                        .frame(width: 38, height: 38)
-                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Decrease text size")
+                    Spacer()
+                    Button { showSpeed = true } label: {
+                        Text("\(engine.wpm) WPM")
+                            .font(.caption.monospacedDigit())
+                            .padding(.horizontal, 10)
+                            .frame(height: 34)
+                    }
+                    .buttonStyle(.bordered)
 
-                Button { changeTextSize(for: engine.mode, by: 2) } label: {
-                    Text("A").font(.title3)
-                        .frame(width: 38, height: 38)
-                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Increase text size")
+                    Button { showAppearance = true } label: {
+                        Image(systemName: "textformat.size").frame(width: 34, height: 34)
+                    }
                 }
             } else {
                 let readingWPM = effectiveBookWPM(book: book, engine: engine)
-                let minutesLeft = engine.estimatedMinutesRemaining(atWPM: readingWPM)
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label(engine.currentChapter?.title ?? "Reading", systemImage: "book.pages")
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Text("\(readingWPM > 0 ? readingWPM.formatted() : "—") WPM • \(minutesLeft) min left")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("\(readingWPM > 0 ? readingWPM.formatted() : "—") WPM")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Button { addBookmark(engine: engine) } label: { Image(systemName: "bookmark") }
                     Button { showAppearance = true } label: { Image(systemName: "textformat.size") }
                 }
-                .frame(minHeight: 40)
+                .frame(height: 32)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(.ultraThinMaterial)
     }
 
@@ -558,8 +496,6 @@ struct ReaderView: View {
                     }
                     Toggle("Ramp up speed gradually", isOn: $speedRamping)
                         .onChange(of: speedRamping) { _, value in engine.speedRamping = value }
-                    Toggle("Chapter comprehension checks", isOn: $comprehensionCheckpoints)
-                        .onChange(of: comprehensionCheckpoints) { _, value in engine.comprehensionCheckpoints = value }
                     Stepper("Phrase size: \(phraseSize) words", value: $phraseSize, in: 2...5)
                         .onChange(of: phraseSize) { _, value in engine.phraseSize = value }
                 }
@@ -718,9 +654,27 @@ struct ReaderView: View {
                     LabeledContent("Format", value: book.format.label)
                     LabeledContent("Source", value: book.sourceFileName)
                 }
+                Section {
+                    Button("Reset reading statistics", role: .destructive) {
+                        showBookStatsResetConfirmation = true
+                    }
+                } footer: {
+                    Text("Keeps your reading position, bookmarks, highlights, and notes.")
+                }
             }
             .navigationTitle("Book details")
             .navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog(
+                "Reset statistics for this book?",
+                isPresented: $showBookStatsResetConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Reset reading statistics", role: .destructive) {
+                    store.resetReadingStats(for: book.id)
+                    engine.resetCurrentSessionStats()
+                }
+                Button("Cancel", role: .cancel) {}
+            }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showInfo = false } } }
         }
     }
@@ -736,7 +690,6 @@ struct ReaderView: View {
                 wpm: storedWPM,
                 pacing: currentPacing,
                 speedRamping: speedRamping,
-                comprehensionCheckpoints: comprehensionCheckpoints,
                 phraseSize: phraseSize
             )
             holder.engine?.mode = ReadingMode(rawValue: storedMode) ?? .book
@@ -1150,7 +1103,7 @@ private struct BookReaderPane: View {
                         }
                     }
                     .padding(.horizontal, margin)
-                    .padding(.vertical, 40)
+                    .padding(.vertical, 20)
                 }
                 .coordinateSpace(name: "book-scroll")
                 .onAppear {
@@ -1174,6 +1127,12 @@ private struct BookReaderPane: View {
                 }
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            relativePageFooter(
+                current: min(engine.currentIndex / 250 + 1, max(1, Int(ceil(Double(engine.tokens.count) / 250.0)))),
+                total: max(1, Int(ceil(Double(engine.tokens.count) / 250.0)))
+            )
+        }
     }
 
     private func pagedReader(
@@ -1196,12 +1155,19 @@ private struct BookReaderPane: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, margin)
-                .padding(.vertical, 24)
+                .padding(.top, 16)
+                .padding(.bottom, 4)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .tag(page)
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: engine.showControls ? .automatic : .never))
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .overlay(alignment: .bottomTrailing) {
+            relativePageFooter(
+                current: pageIndex(containing: engine.currentIndex, in: pages) + 1,
+                total: max(pages.count, 1)
+            )
+        }
     }
 
     private func pageIndex(containing wordIndex: Int, in pages: [Range<Int>]) -> Int {
@@ -1276,6 +1242,15 @@ private struct BookScrollPositionKey: PreferenceKey {
     }
 }
 
+private func relativePageFooter(current: Int, total: Int) -> some View {
+    Text("\(min(max(current, 1), max(total, 1))) / \(max(total, 1))")
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.tertiary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .allowsHitTesting(false)
+}
+
 private struct GuidedReaderPane: View {
     @StateObject private var paginationCache = GuidedPaginationCache()
     @ObservedObject var engine: ReaderEngine
@@ -1307,7 +1282,7 @@ private struct GuidedReaderPane: View {
             )
             let page = pageIndex(containing: engine.currentIndex, in: pages)
 
-            VStack(spacing: 0) {
+            ZStack(alignment: .bottomTrailing) {
                 VStack(alignment: .leading, spacing: lineSpacing * 1.5) {
                     if pages.indices.contains(page) {
                         ForEach(engine.contentBlocks(in: pages[page])) { block in
@@ -1319,23 +1294,11 @@ private struct GuidedReaderPane: View {
                     }
                 }
                 .padding(.horizontal, margin)
-                .padding(.top, 24)
+                .padding(.top, 16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .id("\(engine.currentChapterRange.lowerBound)-\(page)")
 
-                if engine.showControls {
-                    HStack {
-                        Text(engine.currentChapter?.title ?? "Guided reading")
-                            .lineLimit(1)
-                        Spacer()
-                        Text("Chapter page \(page + 1) of \(max(pages.count, 1))")
-                            .monospacedDigit()
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, margin)
-                    .padding(.bottom, 8)
-                }
+                relativePageFooter(current: page + 1, total: max(pages.count, 1))
             }
             .contentShape(Rectangle())
             .simultaneousGesture(
@@ -1486,7 +1449,7 @@ private final class GuidedPaginationCache: ObservableObject {
         let emphasizedFont = font.uiFont(size: fontSize, weight: .bold)
         let availableWidth = max(120, size.width - margin * 2)
         let lineHeight = max(regularFont.lineHeight + lineSpacing + 2, 14)
-        let maxLines = max(2, Int(max(60, size.height - 70) / lineHeight))
+        let maxLines = max(2, Int(max(60, size.height - 20) / lineHeight))
         let spaceWidth = fontSize * 0.24 + wordSpacing
         let paragraphIndent = fontSize * 1.5
         let imageHeight = min(190, size.height * 0.32)
@@ -1854,31 +1817,6 @@ private struct AnnotationSheet: View {
             note: kind == .note ? note : nil
         )
         dismiss()
-    }
-}
-
-private struct ComprehensionSheet: View {
-    let chapter: DocumentChapter
-    let submit: (Int) -> Void
-
-    var body: some View {
-        VStack(spacing: 22) {
-            Image(systemName: "brain.head.profile").font(.system(size: 42)).foregroundStyle(.tint)
-            VStack(spacing: 6) {
-                Text("Quick comprehension check").font(.title2.bold())
-                Text("Before \(chapter.title), how well did you understand the previous section?")
-                    .multilineTextAlignment(.center).foregroundStyle(.secondary)
-            }
-            HStack(spacing: 10) {
-                ForEach(1...5, id: \.self) { rating in
-                    Button("\(rating)") { submit(rating) }
-                        .buttonStyle(.borderedProminent)
-                }
-            }
-            Text("1 = lost • 5 = completely clear").font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(28)
-        .presentationDetents([.medium])
     }
 }
 

@@ -60,7 +60,6 @@ enum ReaderOrientationLock: String, CaseIterable, Identifiable {
 enum PacingPreset: String, CaseIterable, Identifiable {
     case recommended = "Balanced"
     case smooth = "Smooth"
-    case comprehension = "Comprehension"
     case custom = "Custom"
     var id: String { rawValue }
 
@@ -93,20 +92,10 @@ struct ReaderPacing: Equatable {
         imagePauseSeconds: 0.55
     )
 
-    static let comprehension = ReaderPacing(
-        enabled: true,
-        sentenceMultiplier: 2.1,
-        clauseMultiplier: 1.65,
-        commaMultiplier: 1.35,
-        longWordMultiplier: 1.2,
-        imagePauseSeconds: 1.0
-    )
-
     static func preset(_ preset: PacingPreset) -> ReaderPacing? {
         switch preset {
         case .recommended: return .recommended
         case .smooth: return .smooth
-        case .comprehension: return .comprehension
         case .custom: return nil
         }
     }
@@ -141,7 +130,7 @@ struct BookRecord: Identifiable, Codable, Hashable {
         sourcePageCount ?? max(1, Int(ceil(Double(totalWords) / 250.0)))
     }
 
-    var pagesRead: Double { progress * Double(pageCount) }
+    var pagesRead: Double { Double(totalWordsTraversed) / 250.0 }
 
     var averageWPM: Int {
         guard readingSeconds > 1 else { return 0 }
@@ -327,18 +316,9 @@ struct ChapterReadingMetrics: Identifiable, Equatable {
     }
 }
 
-struct ComprehensionCheck: Identifiable, Codable, Equatable {
-    var id: UUID
-    var bookID: UUID
-    var wordIndex: Int
-    var rating: Int
-    var createdAt: Date
-}
-
 struct ReaderActivity: Codable {
     var sessions: [ReadingSession] = []
     var annotations: [ReadingAnnotation] = []
-    var comprehensionChecks: [ComprehensionCheck] = []
 }
 
 struct AggregateMetrics {
