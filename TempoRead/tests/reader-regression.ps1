@@ -2,6 +2,8 @@ $ErrorActionPreference = 'Stop'
 
 $readerView = Get-Content -Raw (Join-Path $PSScriptRoot '..\ReaderView.swift')
 $readerEngine = Get-Content -Raw (Join-Path $PSScriptRoot '..\ReaderEngine.swift')
+$models = Get-Content -Raw (Join-Path $PSScriptRoot '..\Models.swift')
+$libraryStore = Get-Content -Raw (Join-Path $PSScriptRoot '..\LibraryStore.swift')
 
 $failures = [System.Collections.Generic.List[string]]::new()
 
@@ -55,6 +57,20 @@ Assert-SourceMatch $readerEngine 'func trackBookPosition\(at index: Int\)' `
     'Book scrolling must update reading position so words-read and speed statistics remain meaningful.'
 Assert-SourceMatch $readerEngine 'func setReaderActive\(_ active: Bool\)' `
     'Book reading time must exclude time while the app is inactive.'
+Assert-SourceDoesNotMatch $readerView 'proposal\.width \?\? \.infinity' `
+    'Word wrapping must never measure at infinite width and then place at finite width.'
+Assert-SourceMatch $models 'struct ChapterReadingMetrics' `
+    'Chapter-level reading metrics must have a stable saved-data representation.'
+Assert-SourceMatch $models 'var chapterStartWordIndex: Int\?' `
+    'Reading sessions must retain their chapter identity across launches.'
+Assert-SourceMatch $readerEngine 'splitSessionAtChapterBoundaryIfNeeded\(\)' `
+    'Reading sessions must be split when traversal enters another chapter.'
+Assert-SourceMatch $readerEngine 'chapterStartWordIndex: sessionChapterStartWordIndex' `
+    'Every newly saved session must include its chapter identity.'
+Assert-SourceMatch $libraryStore 'func chapterMetrics\(for bookID: UUID' `
+    'Saved sessions must be aggregatable per book and chapter.'
+Assert-SourceMatch $readerView 'WPM[\s\S]{0,160}min left' `
+    'Book mode must show words per minute and anticipated minutes remaining together.'
 
 if ($failures.Count -gt 0) {
     $failures | ForEach-Object { Write-Error $_ -ErrorAction Continue }

@@ -11,10 +11,7 @@ final class ReaderEngine: ObservableObject {
         }
         didSet {
             guard mode != oldValue else { return }
-            sessionStartedAt = Date()
-            sessionWords = 0
-            sessionSeconds = 0
-            bookActiveStart = mode == .book && readerIsActive ? Date() : nil
+            resetCurrentSegment()
         }
     }
     @Published var isPlaying = false
@@ -44,6 +41,8 @@ final class ReaderEngine: ObservableObject {
     private var sessionStartedAt = Date()
     private var sessionWords = 0
     private var sessionSeconds = 0.0
+    private var sessionChapterStartWordIndex: Int? = nil
+    private var sessionChapterTitle: String? = nil
     private var sessionFinished = false
     private var readerIsActive = true
     private var bookActiveStart: Date? = Date()
@@ -78,6 +77,9 @@ final class ReaderEngine: ObservableObject {
         self.speedRamping = speedRamping
         self.comprehensionCheckpoints = comprehensionCheckpoints
         self.phraseSize = min(max(2, phraseSize), 5)
+        let chapter = chapterIdentity(at: startingIndex)
+        self.sessionChapterStartWordIndex = chapter.startWordIndex
+        self.sessionChapterTitle = chapter.title
     }
 
     deinit { playbackTask?.cancel() }
@@ -116,6 +118,20 @@ final class ReaderEngine: ObservableObject {
     var estimatedMinutesRemaining: Int {
         guard wpm > 0 else { return 0 }
         return Int(ceil(Double(remainingWords) / Double(wpm)))
+    }
+    func estimatedMinutesRemaining(atWPM readingWPM: Int) -> Int {
+        guard readingWPM > 0 else { return estimatedMinutesRemaining }
+        return Int(ceil(Double(remainingWords) / Double(readingWPM)))
+    }
+    var currentSessionWordsRead: Int { sessionWords + unsavedWords }
+    var currentSessionReadingSeconds: Double {
+        var seconds = sessionSeconds
+        if mode == .book, let bookActiveStart {
+            seconds += max(0, Date().timeIntervalSince(bookActiveStart))
+        } else if mode.isSpeedReading, let activeStart {
+            seconds += max(0, Date().timeIntervalSince(activeStart))
+        }
+        return seconds
     }
     var currentChapter: DocumentChapter? {
         currentChapterIndex.map { chapters[$0] }
@@ -159,11 +175,13 @@ final class ReaderEngine: ObservableObject {
                     self.currentIndex = checkpoint.startWordIndex
                     self.unsavedWords += wordsToCheckpoint
                     self.pause()
+                    self.splitSessionAtChapterBoundaryIfNeeded()
                     self.pendingCheckpoint = checkpoint
                     break
                 }
                 self.currentIndex = nextIndex
                 self.unsavedWords += traversed
+                self.splitSessionAtChapterBoundaryIfNeeded()
                 if self.unsavedWords >= 20 { self.flushProgress(keepActive: true) }
             }
         }
@@ -181,6 +199,7 @@ final class ReaderEngine: ObservableObject {
         let wasPlaying = isPlaying
         if wasPlaying { pause() }
         currentIndex = min(max(0, currentIndex + delta), max(tokens.count - 1, 0))
+        splitSessionAtChapterBoundaryIfNeeded()
         store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
         if wasPlaying { play() }
     }
@@ -194,6 +213,7 @@ final class ReaderEngine: ObservableObject {
             forwardHistory.removeAll()
         }
         currentIndex = target
+        splitSessionAtChapterBoundaryIfNeeded()
         store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
         if wasPlaying { play() }
     }
@@ -204,6 +224,7 @@ final class ReaderEngine: ObservableObject {
         guard target != currentIndex else { return }
         sessionWords += abs(target - currentIndex)
         currentIndex = target
+        splitSessionAtChapterBoundaryIfNeeded()
         store?.setPosition(bookID: bookID, currentWordIndex: target)
     }
 
@@ -224,6 +245,7 @@ final class ReaderEngine: ObservableObject {
         if wasPlaying { pause() }
         let target = Int((Double(max(tokens.count - 1, 0)) * min(max(fraction, 0), 1)).rounded())
         currentIndex = target
+        splitSessionAtChapterBoundaryIfNeeded()
         store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
         if wasPlaying { play() }
     }
@@ -235,6 +257,7 @@ final class ReaderEngine: ObservableObject {
         if wasPlaying { pause() }
         let offset = Int((Double(max(range.count - 1, 0)) * min(max(fraction, 0), 1)).rounded())
         currentIndex = range.lowerBound + offset
+        splitSessionAtChapterBoundaryIfNeeded()
         store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
         if wasPlaying { play() }
     }
@@ -245,11 +268,12 @@ final class ReaderEngine: ObservableObject {
 
     func setReaderActive(_ active: Bool) {
         guard readerIsActive != active else { return }
-        if !active, mode == .book, !sessionFinished {
+        if !active, !sessionFinished {
+            if isPlaying { pause() }
             recordCurrentSegment()
-            sessionStartedAt = Date()
-            sessionWords = 0
-            sessionSeconds = 0
+            readerIsActive = false
+            resetCurrentSegment()
+            return
         }
         readerIsActive = active
         if active, mode == .book, !sessionFinished { bookActiveStart = Date() }
@@ -378,8 +402,32 @@ final class ReaderEngine: ObservableObject {
         }
         store?.addSession(ReadingSession(
             id: UUID(), bookID: bookID, startedAt: sessionStartedAt, endedAt: endedAt,
-            wordsRead: sessionWords, readingSeconds: sessionSeconds, mode: mode
+            wordsRead: sessionWords, readingSeconds: sessionSeconds, mode: mode,
+            chapterStartWordIndex: sessionChapterStartWordIndex,
+            chapterTitle: sessionChapterTitle
         ))
+    }
+
+    private func resetCurrentSegment(at date: Date = Date()) {
+        sessionStartedAt = date
+        sessionWords = 0
+        sessionSeconds = 0
+        unsavedWords = 0
+        let chapter = chapterIdentity(at: currentIndex)
+        sessionChapterStartWordIndex = chapter.startWordIndex
+        sessionChapterTitle = chapter.title
+        bookActiveStart = mode == .book && readerIsActive ? date : nil
+        activeStart = mode.isSpeedReading && isPlaying ? date : nil
+    }
+
+    private func splitSessionAtChapterBoundaryIfNeeded() {
+        let chapter = chapterIdentity(at: currentIndex)
+        guard chapter.startWordIndex != sessionChapterStartWordIndex else { return }
+        if mode.isSpeedReading, activeStart != nil {
+            flushProgress(keepActive: false)
+        }
+        recordCurrentSegment()
+        resetCurrentSegment()
     }
 
     private func flushBookReadingTime(at date: Date = Date()) {
@@ -427,14 +475,23 @@ final class ReaderEngine: ObservableObject {
     }
 
     private var currentChapterIndex: Int? {
+        chapterIndex(containing: currentIndex)
+    }
+
+    private func chapterIndex(containing wordIndex: Int) -> Int? {
         guard !chapters.isEmpty else { return nil }
         var lower = 0
         var upper = chapters.count
         while lower < upper {
             let middle = (lower + upper) / 2
-            if chapters[middle].startWordIndex <= currentIndex { lower = middle + 1 } else { upper = middle }
+            if chapters[middle].startWordIndex <= wordIndex { lower = middle + 1 } else { upper = middle }
         }
         return lower > 0 ? lower - 1 : nil
+    }
+
+    private func chapterIdentity(at wordIndex: Int) -> (startWordIndex: Int?, title: String?) {
+        guard let index = chapterIndex(containing: wordIndex) else { return (nil, nil) }
+        return (chapters[index].startWordIndex, chapters[index].title)
     }
 
     private static func makeChapterRanges(chapters: [DocumentChapter], tokenCount: Int) -> [Range<Int>] {

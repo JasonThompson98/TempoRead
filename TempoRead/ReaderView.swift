@@ -74,8 +74,8 @@ struct ReaderView: View {
         }
         .task { loadEngine() }
         .onChange(of: scenePhase) { _, phase in
-            holder.engine?.setReaderActive(phase == .active)
             if phase != .active { holder.engine?.pause() }
+            holder.engine?.setReaderActive(phase == .active)
         }
         .onAppear { applyOrientationLock(orientationLock) }
         .onChange(of: orientationLockName) { _, _ in applyOrientationLock(orientationLock) }
@@ -152,7 +152,7 @@ struct ReaderView: View {
                 readerTapGesture(engine: engine)
             )
             if engine.showControls {
-                bottomControls(engine: engine)
+                bottomControls(engine: engine, book: book)
             }
         }
         .environmentObject(engine)
@@ -253,7 +253,7 @@ struct ReaderView: View {
         dismiss()
     }
 
-    private func bottomControls(engine: ReaderEngine) -> some View {
+    private func bottomControls(engine: ReaderEngine, book: BookRecord) -> some View {
         VStack(spacing: 13) {
             HStack(spacing: 12) {
                 Text("\(engine.chapterProgressPercent)% • \(engine.chapterTimeRemainingLabel)")
@@ -348,10 +348,17 @@ struct ReaderView: View {
                 .accessibilityLabel("Increase text size")
                 }
             } else {
+                let readingWPM = effectiveBookWPM(book: book, engine: engine)
+                let minutesLeft = engine.estimatedMinutesRemaining(atWPM: readingWPM)
                 HStack {
-                    Label(engine.currentChapter?.title ?? "Reading", systemImage: "book.pages")
-                        .font(.subheadline)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(engine.currentChapter?.title ?? "Reading", systemImage: "book.pages")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Text("\(readingWPM > 0 ? readingWPM.formatted() : "—") WPM • \(minutesLeft) min left")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Button { addBookmark(engine: engine) } label: { Image(systemName: "bookmark") }
                     Button { showAppearance = true } label: { Image(systemName: "textformat.size") }
@@ -363,6 +370,13 @@ struct ReaderView: View {
         .padding(.top, 12)
         .padding(.bottom, 10)
         .background(.ultraThinMaterial)
+    }
+
+    private func effectiveBookWPM(book: BookRecord, engine: ReaderEngine) -> Int {
+        let words = book.totalWordsTraversed + engine.currentSessionWordsRead
+        let seconds = book.readingSeconds + engine.currentSessionReadingSeconds
+        guard seconds > 1 else { return 0 }
+        return Int((Double(words) / seconds * 60).rounded())
     }
 
     private func changeWPM(_ engine: ReaderEngine, by delta: Int) {
@@ -670,6 +684,9 @@ struct ReaderView: View {
 
     private func bookInfo(book: BookRecord, engine: ReaderEngine) -> some View {
         NavigationStack {
+            let readingWPM = effectiveBookWPM(book: book, engine: engine)
+            let readingSeconds = book.readingSeconds + engine.currentSessionReadingSeconds
+            let chapters = store.chapterMetrics(for: book.id)
             List {
                 Section("Progress") {
                     LabeledContent("Through book", value: "\(book.progressPercent)%")
@@ -677,10 +694,25 @@ struct ReaderView: View {
                     LabeledContent("Current word", value: "\(engine.currentIndex.formatted()) of \(book.totalWords.formatted())")
                     LabeledContent("Pages read", value: String(format: "%.1f of %d", book.pagesRead, book.pageCount))
                 }
-                Section("Reading metrics") {
-                    LabeledContent("Average WPM", value: "\(book.averageWPM)")
-                    LabeledContent("Time spent", value: book.readingSeconds.shortDuration)
-                    LabeledContent("Estimated time left", value: "\(engine.estimatedMinutesRemaining) min")
+                Section("Lifetime metrics") {
+                    LabeledContent("Average WPM", value: readingWPM > 0 ? "\(readingWPM)" : "—")
+                    LabeledContent("Time spent", value: readingSeconds.shortDuration)
+                    LabeledContent(
+                        "Estimated time left",
+                        value: "\(engine.estimatedMinutesRemaining(atWPM: readingWPM)) min"
+                    )
+                }
+                if !chapters.isEmpty {
+                    Section("Chapters") {
+                        ForEach(chapters) { chapter in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(chapter.chapterTitle).font(.subheadline).lineLimit(1)
+                                Text("\(chapter.averageWPM) WPM • \(chapter.wordsRead.formatted()) words • \(chapter.readingSeconds.shortDuration)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
                 Section("File") {
                     LabeledContent("Format", value: book.format.label)
@@ -787,6 +819,7 @@ private struct TypographyPreview: View {
                         .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1161,6 +1194,7 @@ private struct BookReaderPane: View {
                         contentBlock(block, annotations: annotations, imageMaxHeight: imageMaxHeight)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, margin)
                 .padding(.vertical, 24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -1193,6 +1227,7 @@ private struct BookReaderPane: View {
                         .id(index)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .image(let image):
             InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
         }
@@ -1335,6 +1370,7 @@ private struct GuidedReaderPane: View {
                         .id(index)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .image(let image):
             InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
         }
@@ -1475,8 +1511,15 @@ private final class GuidedPaginationCache: ObservableObject {
         var pageStart = chapter.lowerBound
         var line = 1
         var lineWidth: CGFloat = 0
+        let chapterStarts = Set(engine.chapters.map(\.startWordIndex))
 
         for index in chapter {
+            if index > pageStart, chapterStarts.contains(index) {
+                pages.append(pageStart..<index)
+                pageStart = index
+                line = 1
+                lineWidth = 0
+            }
             if let requiredLines = imageLineCosts[index] {
                 if lineWidth > 0 {
                     line += 1
@@ -1598,7 +1641,10 @@ private struct WordWrapLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) -> CGSize {
-        layout(subviews: subviews, width: proposal.width ?? .infinity).size
+        // The frame around each use normally supplies a finite proposal. A conservative
+        // phone-column fallback prevents measuring as one line and then wrapping at placement.
+        let measurementWidth = max(1, proposal.width ?? 320)
+        return layout(subviews: subviews, width: measurementWidth).size
     }
 
     func placeSubviews(

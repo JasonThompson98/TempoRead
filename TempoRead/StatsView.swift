@@ -89,7 +89,7 @@ struct StatsView: View {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(store.book(id: session.bookID)?.title ?? "Deleted book").font(.headline).lineLimit(1)
-                                    Text("\(session.mode.rawValue) • \(session.endedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    Text("\(session.chapterTitle ?? session.mode.rawValue) • \(session.endedAt.formatted(date: .abbreviated, time: .shortened))")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -109,15 +109,31 @@ struct StatsView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("By book").font(.title3.bold())
                         ForEach(store.books) { book in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(book.title).font(.headline).lineLimit(1)
-                                    Text("\(book.averageWPM) WPM • \(book.readingSeconds.shortDuration) • \(book.progressPercent)%")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(book.title).font(.headline).lineLimit(1)
+                                        Text("\(book.averageWPM) WPM • \(book.readingSeconds.shortDuration) • \(book.progressPercent)%")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    ProgressRing(progress: book.progress, size: 48)
                                 }
-                                Spacer()
-                                ProgressRing(progress: book.progress, size: 48)
+
+                                let chapters = store.chapterMetrics(for: book.id)
+                                ForEach(chapters) { chapter in
+                                    Divider()
+                                    HStack {
+                                        Text(chapter.chapterTitle)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(chapter.averageWPM) WPM • \(chapter.readingSeconds.shortDuration)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                             .padding(14)
                             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))

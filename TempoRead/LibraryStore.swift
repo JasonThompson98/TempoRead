@@ -60,6 +60,29 @@ final class LibraryStore: ObservableObject {
         return activity.sessions.filter { $0.bookID == bookID }
     }
 
+    func chapterMetrics(for bookID: UUID) -> [ChapterReadingMetrics] {
+        var totals: [Int: ChapterReadingMetrics] = [:]
+        for session in activity.sessions where session.bookID == bookID {
+            guard let chapterStart = session.chapterStartWordIndex else { continue }
+            var metrics = totals[chapterStart] ?? ChapterReadingMetrics(
+                bookID: bookID,
+                chapterStartWordIndex: chapterStart,
+                chapterTitle: session.chapterTitle ?? "Chapter",
+                wordsRead: 0,
+                readingSeconds: 0,
+                sessionCount: 0,
+                lastReadAt: nil
+            )
+            metrics.wordsRead += max(0, session.wordsRead)
+            metrics.readingSeconds += max(0, session.readingSeconds)
+            metrics.sessionCount += 1
+            metrics.lastReadAt = max(metrics.lastReadAt ?? session.endedAt, session.endedAt)
+            if let title = session.chapterTitle, !title.isEmpty { metrics.chapterTitle = title }
+            totals[chapterStart] = metrics
+        }
+        return totals.values.sorted { $0.chapterStartWordIndex < $1.chapterStartWordIndex }
+    }
+
     func addAnnotation(
         bookID: UUID,
         kind: AnnotationKind,

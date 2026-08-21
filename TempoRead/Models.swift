@@ -302,7 +302,25 @@ struct ReadingSession: Identifiable, Codable, Equatable {
     var wordsRead: Int
     var readingSeconds: Double
     var mode: ReadingMode
+    var chapterStartWordIndex: Int? = nil
+    var chapterTitle: String? = nil
 
+    var averageWPM: Int {
+        guard readingSeconds > 1 else { return 0 }
+        return Int((Double(wordsRead) / readingSeconds * 60).rounded())
+    }
+}
+
+struct ChapterReadingMetrics: Identifiable, Equatable {
+    var bookID: UUID
+    var chapterStartWordIndex: Int
+    var chapterTitle: String
+    var wordsRead: Int
+    var readingSeconds: Double
+    var sessionCount: Int
+    var lastReadAt: Date?
+
+    var id: String { "\(bookID.uuidString)-\(chapterStartWordIndex)" }
     var averageWPM: Int {
         guard readingSeconds > 1 else { return 0 }
         return Int((Double(wordsRead) / readingSeconds * 60).rounded())
