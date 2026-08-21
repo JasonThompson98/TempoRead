@@ -2,9 +2,11 @@ $ErrorActionPreference = 'Stop'
 
 $readerView = Get-Content -Raw (Join-Path $PSScriptRoot '..\ReaderView.swift')
 $readerEngine = Get-Content -Raw (Join-Path $PSScriptRoot '..\ReaderEngine.swift')
+$readerPageLayout = Get-Content -Raw (Join-Path $PSScriptRoot '..\ReaderPageLayout.swift')
 $models = Get-Content -Raw (Join-Path $PSScriptRoot '..\Models.swift')
 $libraryStore = Get-Content -Raw (Join-Path $PSScriptRoot '..\LibraryStore.swift')
 $statsView = Get-Content -Raw (Join-Path $PSScriptRoot '..\StatsView.swift')
+$project = Get-Content -Raw (Join-Path $PSScriptRoot '..\..\project.yml')
 $allSwift = (Get-ChildItem (Join-Path $PSScriptRoot '..') -Filter '*.swift' | ForEach-Object {
     Get-Content -Raw $_.FullName
 }) -join "`n"
@@ -97,10 +99,24 @@ Assert-SourceMatch $readerView '@AppStorage\("readerBottomPadding"\)[^\n]*reader
     'Reader bottom padding must be persisted as an appearance setting.'
 Assert-SourceMatch $readerView 'Slider\(value: \$readerBottomPadding, in: 0\.\.\.150, step: 1\)' `
     'Reader bottom padding must be adjustable from 0 through 150 pixels.'
-Assert-SourceMatch $readerView 'let bottomPadding: Int' `
+Assert-SourceMatch $readerPageLayout 'let bottomPadding: CGFloat' `
     'Viewport pagination must cache separately for each bottom-padding value.'
-Assert-SourceMatch $readerView 'size\.height - 16 - bottomPadding' `
+Assert-SourceMatch $readerPageLayout 'viewportHeight - topPadding - bottomPadding' `
     'Viewport page capacity must be recalculated from the selected bottom padding.'
+Assert-SourceMatch $readerView 'ReaderPageLayout\.lines\(' `
+    'On-screen word placement must use the shared reader line-layout module.'
+Assert-SourceMatch $readerPageLayout 'let result = lines\(' `
+    'Pagination must use the same line-layout module as on-screen placement.'
+Assert-SourceDoesNotMatch $readerView 'final class GuidedPaginationCache' `
+    'The obsolete independent pagination estimator must not return.'
+Assert-SourceDoesNotMatch $readerView 'enum ReaderTextStyler' `
+    'Typography styling must remain local to the shared reader layout module.'
+Assert-SourceMatch $readerPageLayout 'enum ReaderTextStyler' `
+    'The reader layout module must own the typography used by rendering and measurement.'
+Assert-SourceDoesNotMatch $readerPageLayout 'measuredWidth[\s\S]{0,120}\+ 6' `
+    'Pagination must not inflate every word with an unrendered width allowance.'
+Assert-SourceMatch $project 'TempoReadTests:' `
+    'The project must retain its executable reader-layout unit-test target.'
 Assert-SourceMatch $readerView '\.statusBarHidden\(true\)' `
     'The reader must hide the iOS status bar.'
 Assert-SourceMatch $allSwift '(?s)setCategory\([^\n]*(?:\.ambient|mixWithOthers)' `

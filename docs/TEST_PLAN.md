@@ -29,6 +29,8 @@ Test at least one of each:
 - Guided mode follows the active row.
 - RSVP focus letter remains visually centered enough for short and long words.
 - Sentence punctuation produces visibly longer pauses than ordinary tokens.
+- Reader page-layout unit tests verify exact line height, contiguous page ranges, dynamic
+  bottom-padding repagination, and the shared rendered/paginated word metric.
 
 ## Metrics
 

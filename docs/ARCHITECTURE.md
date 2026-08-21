@@ -14,6 +14,17 @@ TempoRead is deliberately local-first and narrow: import books, normalize text, 
 6. `ReaderEngine` tokenizes the text into words, advances at the selected WPM, and batches progress writes.
 7. `LibraryStore` aggregates per-book metrics for the stats view.
 
+## Reader page layout
+
+`ReaderPageLayout` is the single layout module for Book and Guide text. Its interface accepts
+the viewport, typography, spacing, padding, and normalized document content and returns fitted
+line and page results. The same line-layout implementation drives both pagination and SwiftUI
+word placement; callers must not maintain a second word-width or wrapping estimator.
+
+`ReaderPaginator` owns caching behind that interface. Every setting that changes geometry is
+part of the configuration cache key, so changing orientation, font, margins, spacing, or bottom
+padding produces new viewport pages and immediately updates page-relative reader metrics.
+
 ## Reader timing
 
 The base interval is `60 / WPM` seconds. TempoRead applies a modest pause multiplier after commas, semicolons/colons, sentence endings, and unusually long tokens. This makes the displayed WPM a target pacing setting while the measured average WPM reflects actual active reading time.

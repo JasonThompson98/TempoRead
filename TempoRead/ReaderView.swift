@@ -61,6 +61,20 @@ struct ReaderView: View {
             imagePauseSeconds: imagePauseSeconds
         )
     }
+    private var pageStyle: ReaderPageStyle {
+        ReaderPageStyle(
+            fontSize: guidedFontSize,
+            font: readerFont,
+            boldText: readerBoldText,
+            margin: readerMargin,
+            bottomPadding: readerBottomPadding,
+            lineSpacing: readerLineSpacing,
+            characterSpacing: readerCharacterSpacing,
+            wordSpacing: readerWordSpacing,
+            justified: readerJustified,
+            fastPrefix: readerFastPrefix
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -100,16 +114,7 @@ struct ReaderView: View {
                 if engine.mode == .book {
                     BookReaderPane(
                         engine: engine,
-                        fontSize: guidedFontSize,
-                        font: readerFont,
-                        boldText: readerBoldText,
-                        margin: readerMargin,
-                        bottomPadding: readerBottomPadding,
-                        lineSpacing: readerLineSpacing,
-                        characterSpacing: readerCharacterSpacing,
-                        wordSpacing: readerWordSpacing,
-                        justified: readerJustified,
-                        fastPrefix: readerFastPrefix,
+                        style: pageStyle,
                         flow: bookFlow,
                         foreground: theme.foregroundColor,
                         annotationIndex: $annotationIndex
@@ -133,16 +138,7 @@ struct ReaderView: View {
                 } else {
                     GuidedReaderPane(
                         engine: engine,
-                        fontSize: guidedFontSize,
-                        font: readerFont,
-                        boldText: readerBoldText,
-                        margin: readerMargin,
-                        bottomPadding: readerBottomPadding,
-                        lineSpacing: readerLineSpacing,
-                        characterSpacing: readerCharacterSpacing,
-                        wordSpacing: readerWordSpacing,
-                        justified: readerJustified,
-                        fastPrefix: readerFastPrefix,
+                        style: pageStyle,
                         dimAmount: guideDimAmount
                     )
                 }
@@ -897,6 +893,14 @@ private struct ReaderWordText: View {
     let characterSpacing: Double
 
     var body: some View {
+        let measuredSize = ReaderTextMetrics.glyphSize(
+            for: token,
+            fontSize: fontSize,
+            font: font,
+            boldText: boldText,
+            fastPrefix: fastPrefix,
+            characterSpacing: characterSpacing
+        )
         Text(ReaderTextStyler.word(
             token,
             fontSize: fontSize,
@@ -905,6 +909,9 @@ private struct ReaderWordText: View {
             fastPrefix: fastPrefix
         ))
         .tracking(characterSpacing)
+        .lineLimit(1)
+        .frame(width: measuredSize.width, height: measuredSize.height, alignment: .leading)
+        .padding(.vertical, ReaderTextMetrics.verticalPadding)
     }
 }
 
@@ -923,51 +930,6 @@ private struct ReaderPhraseText: View {
             fastPrefix: fastPrefix
         ))
         .tracking(characterSpacing)
-    }
-}
-
-private enum ReaderTextStyler {
-    static func word(
-        _ token: ReadingToken,
-        fontSize: Double,
-        font: ReaderFont,
-        boldText: Bool,
-        fastPrefix: Bool
-    ) -> AttributedString {
-        var result = AttributedString(token.text)
-        let baseWeight: Font.Weight = token.isEmphasized ? .bold : (boldText ? .semibold : .regular)
-        var baseFont = font.swiftUIFont(size: fontSize, weight: baseWeight)
-        if token.italicized { baseFont = baseFont.italic() }
-        result.font = baseFont
-
-        if fastPrefix, !result.characters.isEmpty {
-            let count = min(2, result.characters.count)
-            let end = result.characters.index(result.startIndex, offsetBy: count)
-            var prefixFont = font.swiftUIFont(size: fontSize, weight: .bold)
-            if token.italicized { prefixFont = prefixFont.italic() }
-            result[result.startIndex..<end].font = prefixFont
-        }
-        return result
-    }
-
-    static func phrase(
-        _ tokens: [ReadingToken],
-        fontSize: Double,
-        font: ReaderFont,
-        fastPrefix: Bool
-    ) -> AttributedString {
-        var result = AttributedString()
-        for (index, token) in tokens.enumerated() {
-            if index > 0, !token.attachesToPrevious { result.append(AttributedString(" ")) }
-            result.append(word(
-                token,
-                fontSize: fontSize,
-                font: font,
-                boldText: true,
-                fastPrefix: fastPrefix
-            ))
-        }
-        return result
     }
 }
 
@@ -1049,24 +1011,26 @@ private struct PhraseReaderPane: View {
 }
 
 private struct BookReaderPane: View {
-    @StateObject private var paginationCache = GuidedPaginationCache()
+    @StateObject private var paginationCache = ReaderPaginator()
     @State private var scrollPositionIsDrivingIndex = false
     @State private var hasPositionedInitialScroll = false
     @EnvironmentObject private var store: LibraryStore
     @ObservedObject var engine: ReaderEngine
-    let fontSize: Double
-    let font: ReaderFont
-    let boldText: Bool
-    let margin: Double
-    let bottomPadding: Double
-    let lineSpacing: Double
-    let characterSpacing: Double
-    let wordSpacing: Double
-    let justified: Bool
-    let fastPrefix: Bool
+    let style: ReaderPageStyle
     let flow: String
     let foreground: Color
     @Binding var annotationIndex: Int?
+
+    private var fontSize: Double { style.fontSize }
+    private var font: ReaderFont { style.font }
+    private var boldText: Bool { style.boldText }
+    private var margin: Double { style.margin }
+    private var bottomPadding: Double { style.bottomPadding }
+    private var lineSpacing: Double { style.lineSpacing }
+    private var characterSpacing: Double { style.characterSpacing }
+    private var wordSpacing: Double { style.wordSpacing }
+    private var justified: Bool { style.justified }
+    private var fastPrefix: Bool { style.fastPrefix }
 
     var body: some View {
         let annotations = store.annotations(for: engine.bookID)
@@ -1075,17 +1039,7 @@ private struct BookReaderPane: View {
                 let pages = paginationCache.pages(
                     for: engine,
                     range: 0..<engine.tokens.count,
-                    size: geometry.size,
-                    fontSize: fontSize,
-                    font: font,
-                    boldText: boldText,
-                    margin: margin,
-                    bottomPadding: bottomPadding,
-                    lineSpacing: lineSpacing,
-                    characterSpacing: characterSpacing,
-                    wordSpacing: wordSpacing,
-                    justified: justified,
-                    fastPrefix: fastPrefix
+                    configuration: pageConfiguration(size: geometry.size)
                 )
                 pagedReader(
                     pages: pages,
@@ -1104,17 +1058,7 @@ private struct BookReaderPane: View {
             let pages = paginationCache.pages(
                 for: engine,
                 range: 0..<engine.tokens.count,
-                size: geometry.size,
-                fontSize: fontSize,
-                font: font,
-                boldText: boldText,
-                margin: margin,
-                bottomPadding: bottomPadding,
-                lineSpacing: lineSpacing,
-                characterSpacing: characterSpacing,
-                wordSpacing: wordSpacing,
-                justified: justified,
-                fastPrefix: fastPrefix
+                configuration: pageConfiguration(size: geometry.size)
             )
             ScrollViewReader { proxy in
                 ScrollView {
@@ -1205,6 +1149,10 @@ private struct BookReaderPane: View {
         pages.firstIndex(where: { $0.contains(wordIndex) }) ?? max(pages.count - 1, 0)
     }
 
+    private func pageConfiguration(size: CGSize) -> ReaderPageLayout.Configuration {
+        style.configuration(viewportSize: size)
+    }
+
     @ViewBuilder
     private func contentBlock(
         _ block: ReaderContentBlock,
@@ -1253,7 +1201,6 @@ private struct BookReaderPane: View {
             characterSpacing: characterSpacing
         )
             .foregroundStyle(foreground)
-            .padding(.vertical, 1)
             .background(annotationColor(at: index, annotations: annotations))
             .onLongPressGesture { annotationIndex = index }
             .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
@@ -1283,35 +1230,27 @@ private func relativePageFooter(current: Int, total: Int) -> some View {
 }
 
 private struct GuidedReaderPane: View {
-    @StateObject private var paginationCache = GuidedPaginationCache()
+    @StateObject private var paginationCache = ReaderPaginator()
     @ObservedObject var engine: ReaderEngine
-    let fontSize: Double
-    let font: ReaderFont
-    let boldText: Bool
-    let margin: Double
-    let bottomPadding: Double
-    let lineSpacing: Double
-    let characterSpacing: Double
-    let wordSpacing: Double
-    let justified: Bool
-    let fastPrefix: Bool
+    let style: ReaderPageStyle
     let dimAmount: Double
+
+    private var fontSize: Double { style.fontSize }
+    private var font: ReaderFont { style.font }
+    private var boldText: Bool { style.boldText }
+    private var margin: Double { style.margin }
+    private var bottomPadding: Double { style.bottomPadding }
+    private var lineSpacing: Double { style.lineSpacing }
+    private var characterSpacing: Double { style.characterSpacing }
+    private var wordSpacing: Double { style.wordSpacing }
+    private var justified: Bool { style.justified }
+    private var fastPrefix: Bool { style.fastPrefix }
 
     var body: some View {
         GeometryReader { geometry in
             let pages = paginationCache.pages(
                 for: engine,
-                size: geometry.size,
-                fontSize: fontSize,
-                font: font,
-                boldText: boldText,
-                margin: margin,
-                bottomPadding: bottomPadding,
-                lineSpacing: lineSpacing,
-                characterSpacing: characterSpacing,
-                wordSpacing: wordSpacing,
-                justified: justified,
-                fastPrefix: fastPrefix
+                configuration: pageConfiguration(size: geometry.size)
             )
             let page = pageIndex(containing: engine.currentIndex, in: pages)
 
@@ -1353,6 +1292,10 @@ private struct GuidedReaderPane: View {
         pages.firstIndex(where: { $0.contains(wordIndex) }) ?? max(pages.count - 1, 0)
     }
 
+    private func pageConfiguration(size: CGSize) -> ReaderPageLayout.Configuration {
+        style.configuration(viewportSize: size)
+    }
+
     @ViewBuilder
     private func guidedContentBlock(_ block: ReaderContentBlock, imageMaxHeight: CGFloat) -> some View {
         switch block {
@@ -1391,201 +1334,7 @@ private struct GuidedReaderPane: View {
             characterSpacing: characterSpacing
         )
             .foregroundStyle(isFocused ? Color.black : Color.black.opacity(max(0.15, 1 - dimAmount)))
-            .padding(.vertical, 1)
             .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
-    }
-}
-
-@MainActor
-private final class GuidedPaginationCache: ObservableObject {
-    private struct Key: Hashable {
-        let chapterLowerBound: Int
-        let chapterUpperBound: Int
-        let width: Int
-        let height: Int
-        let fontSize: Int
-        let fontName: String
-        let boldText: Bool
-        let margin: Int
-        let bottomPadding: Int
-        let lineSpacing: Int
-        let characterSpacing: Int
-        let wordSpacing: Int
-        let justified: Bool
-        let fastPrefix: Bool
-    }
-
-    private var cachedPages: [Key: [Range<Int>]] = [:]
-
-    func pages(
-        for engine: ReaderEngine,
-        range requestedRange: Range<Int>? = nil,
-        size: CGSize,
-        fontSize: Double,
-        font: ReaderFont,
-        boldText: Bool,
-        margin: Double,
-        bottomPadding: Double,
-        lineSpacing: Double,
-        characterSpacing: Double,
-        wordSpacing: Double,
-        justified: Bool,
-        fastPrefix: Bool
-    ) -> [Range<Int>] {
-        let chapter = requestedRange ?? engine.currentChapterRange
-        guard !chapter.isEmpty else { return [] }
-        let key = Key(
-            chapterLowerBound: chapter.lowerBound,
-            chapterUpperBound: chapter.upperBound,
-            width: Int(size.width.rounded()),
-            height: Int(size.height.rounded()),
-            fontSize: Int((fontSize * 10).rounded()),
-            fontName: font.rawValue,
-            boldText: boldText,
-            margin: Int((margin * 10).rounded()),
-            bottomPadding: Int(bottomPadding.rounded()),
-            lineSpacing: Int((lineSpacing * 10).rounded()),
-            characterSpacing: Int((characterSpacing * 100).rounded()),
-            wordSpacing: Int((wordSpacing * 10).rounded()),
-            justified: justified,
-            fastPrefix: fastPrefix
-        )
-        if let pages = cachedPages[key] { return pages }
-
-        if cachedPages.count >= 24 { cachedPages.removeAll(keepingCapacity: true) }
-        let pages = makePages(
-            for: engine,
-            chapter: chapter,
-            size: size,
-            fontSize: CGFloat(fontSize),
-            font: font,
-            boldText: boldText,
-            margin: CGFloat(margin),
-            bottomPadding: CGFloat(bottomPadding),
-            lineSpacing: CGFloat(lineSpacing),
-            characterSpacing: CGFloat(characterSpacing),
-            wordSpacing: CGFloat(wordSpacing),
-            fastPrefix: fastPrefix
-        )
-        cachedPages[key] = pages
-        return pages
-    }
-
-    private func makePages(
-        for engine: ReaderEngine,
-        chapter: Range<Int>,
-        size: CGSize,
-        fontSize: CGFloat,
-        font: ReaderFont,
-        boldText: Bool,
-        margin: CGFloat,
-        bottomPadding: CGFloat,
-        lineSpacing: CGFloat,
-        characterSpacing: CGFloat,
-        wordSpacing: CGFloat,
-        fastPrefix: Bool
-    ) -> [Range<Int>] {
-        let regularFont = font.uiFont(size: fontSize, weight: boldText ? .semibold : .regular)
-        let emphasizedFont = font.uiFont(size: fontSize, weight: .bold)
-        let availableWidth = max(120, size.width - margin * 2)
-        let lineHeight = max(regularFont.lineHeight + lineSpacing + 2, 14)
-        let maxLines = max(
-            1,
-            Int(max(lineHeight, size.height - 16 - bottomPadding) / lineHeight)
-        )
-        let spaceWidth = fontSize * 0.24 + wordSpacing
-        let paragraphIndent = fontSize * 1.5
-        let imageHeight = min(190, size.height * 0.32)
-        let baseImageLines = max(3, Int(ceil(imageHeight / lineHeight)) + 1)
-        var imageLineCosts: [Int: Int] = [:]
-
-        for image in engine.images {
-            let anchor: Int
-            if chapter.contains(image.anchorWordIndex) {
-                anchor = image.anchorWordIndex
-            } else if chapter.upperBound == engine.tokens.count,
-                      image.anchorWordIndex >= chapter.upperBound {
-                anchor = max(chapter.lowerBound, chapter.upperBound - 1)
-            } else {
-                continue
-            }
-            let captionLines = image.altText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? 2 : 0
-            imageLineCosts[anchor, default: 0] += baseImageLines + captionLines
-        }
-
-        var pages: [Range<Int>] = []
-        var pageStart = chapter.lowerBound
-        var line = 1
-        var lineWidth: CGFloat = 0
-        let chapterStarts = Set(engine.chapters.map(\.startWordIndex))
-
-        for index in chapter {
-            if index > pageStart, chapterStarts.contains(index) {
-                pages.append(pageStart..<index)
-                pageStart = index
-                line = 1
-                lineWidth = 0
-            }
-            if let requiredLines = imageLineCosts[index] {
-                if lineWidth > 0 {
-                    line += 1
-                    lineWidth = 0
-                }
-                if line + requiredLines - 1 > maxLines, index > pageStart {
-                    pages.append(pageStart..<index)
-                    pageStart = index
-                    line = 1
-                }
-                line += requiredLines
-            }
-
-            let token = engine.tokens[index]
-            let tokenFont = token.isEmphasized ? emphasizedFont : regularFont
-            let characters = Array(token.text)
-            let measuredWidth: CGFloat
-            if fastPrefix, !characters.isEmpty {
-                let prefixCount = min(2, characters.count)
-                let prefix = String(characters.prefix(prefixCount))
-                let remainder = String(characters.dropFirst(prefixCount))
-                let prefixFont = font.uiFont(size: fontSize, weight: .bold)
-                measuredWidth = (prefix as NSString).size(withAttributes: [.font: prefixFont]).width
-                    + (remainder as NSString).size(withAttributes: [.font: tokenFont]).width
-            } else {
-                measuredWidth = (token.text as NSString).size(withAttributes: [.font: tokenFont]).width
-            }
-            let wordWidth = min(
-                availableWidth,
-                max(
-                    fontSize * 0.55,
-                    measuredWidth + max(0, CGFloat(characters.count - 1)) * characterSpacing + 6
-                )
-            )
-
-            if index > pageStart, token.startsParagraph {
-                line += 1
-                lineWidth = 0
-            }
-            if token.startsParagraph, lineWidth == 0 {
-                lineWidth = min(paragraphIndent, availableWidth * 0.3)
-            }
-            let leadingSpace = token.attachesToPrevious ? 0 : spaceWidth
-            if lineWidth > 0,
-               lineWidth + leadingSpace + wordWidth > availableWidth,
-               !token.attachesToPrevious {
-                line += 1
-                lineWidth = 0
-            }
-            if line > maxLines, index > pageStart {
-                pages.append(pageStart..<index)
-                pageStart = index
-                line = 1
-                lineWidth = token.startsParagraph ? min(paragraphIndent, availableWidth * 0.3) : 0
-            }
-            lineWidth += (lineWidth > 0 ? leadingSpace : 0) + wordWidth
-        }
-
-        pages.append(pageStart..<chapter.upperBound)
-        return pages
     }
 }
 
@@ -1633,15 +1382,6 @@ private struct WordWrapLayout: Layout {
     let firstLineIndent: CGFloat
     let justified: Bool
 
-    private struct Line {
-        var indices: [Int]
-        var sizes: [CGSize]
-        var spacingsBefore: [CGFloat]
-        var naturalWidth: CGFloat
-        var height: CGFloat
-        var leadingIndent: CGFloat
-    }
-
     func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
@@ -1669,59 +1409,21 @@ private struct WordWrapLayout: Layout {
         }
     }
 
-    private func layout(subviews: Subviews, width: CGFloat) -> (size: CGSize, positions: [CGPoint]) {
-        var lines: [Line] = []
-        var current = Line(
-            indices: [], sizes: [], spacingsBefore: [],
-            naturalWidth: firstLineIndent, height: 0, leadingIndent: firstLineIndent
-        )
-        for (index, subview) in subviews.enumerated() {
-            let size = subview.sizeThatFits(.unspecified)
-            let attachesToPrevious = subview[AttachesToPreviousLayoutKey.self]
-            var spacingBefore = current.indices.isEmpty || attachesToPrevious ? 0 : horizontalSpacing
-            let proposedWidth = current.naturalWidth + spacingBefore + size.width
-            if !current.indices.isEmpty, proposedWidth > width, !attachesToPrevious {
-                lines.append(current)
-                current = Line(
-                    indices: [], sizes: [], spacingsBefore: [],
-                    naturalWidth: 0, height: 0, leadingIndent: 0
+    private func layout(subviews: Subviews, width: CGFloat) -> ReaderPageLayout.Lines {
+        ReaderPageLayout.lines(
+            items: subviews.indices.map { index in
+                ReaderPageLayout.Item(
+                    tokenIndex: index,
+                    size: subviews[index].sizeThatFits(.unspecified),
+                    attachesToPrevious: subviews[index][AttachesToPreviousLayoutKey.self]
                 )
-                spacingBefore = 0
-            }
-            current.naturalWidth += spacingBefore + size.width
-            current.height = max(current.height, size.height)
-            current.indices.append(index)
-            current.sizes.append(size)
-            current.spacingsBefore.append(spacingBefore)
-        }
-        if !current.indices.isEmpty { lines.append(current) }
-
-        var positions = Array(repeating: CGPoint.zero, count: subviews.count)
-        var y: CGFloat = 0
-        var usedWidth: CGFloat = 0
-        for (lineIndex, line) in lines.enumerated() {
-            let canJustify = justified
-                && lineIndex < lines.count - 1
-                && width.isFinite
-            let expandableGaps = line.spacingsBefore.dropFirst().filter { $0 > 0 }.count
-            let justificationExtra = canJustify && expandableGaps > 0
-                ? max(0, width - line.naturalWidth) / CGFloat(expandableGaps)
-                : 0
-            var x = line.leadingIndent
-            for offset in line.indices.indices {
-                if offset > 0 {
-                    let baseSpacing = line.spacingsBefore[offset]
-                    x += baseSpacing + (baseSpacing > 0 ? justificationExtra : 0)
-                }
-                positions[line.indices[offset]] = CGPoint(x: x, y: y)
-                x += line.sizes[offset].width
-            }
-            usedWidth = max(usedWidth, x)
-            y += line.height
-            if lineIndex < lines.count - 1 { y += verticalSpacing }
-        }
-
-        return (CGSize(width: min(usedWidth, width), height: y), positions)
+            },
+            width: width,
+            horizontalSpacing: horizontalSpacing,
+            verticalSpacing: verticalSpacing,
+            firstLineIndent: firstLineIndent,
+            justified: justified
+        )
     }
 }
 
@@ -1877,44 +1579,6 @@ private extension AnnotationKind {
         case .highlight: return "highlighter"
         case .note: return "note.text"
         }
-    }
-}
-
-private extension ReaderFont {
-    var design: Font.Design {
-        switch self {
-        case .fast, .rounded: return .rounded
-        case .serif, .classic: return .serif
-        case .monospaced: return .monospaced
-        }
-    }
-
-    func swiftUIFont(size: CGFloat, weight: Font.Weight) -> Font {
-        if self == .fast {
-            let name: String
-            if weight == .bold || weight == .heavy || weight == .black { name = "AvenirNext-Bold" }
-            else if weight == .semibold { name = "AvenirNext-DemiBold" }
-            else { name = "AvenirNext-Medium" }
-            return .custom(name, fixedSize: size)
-        }
-        return .system(size: size, weight: weight, design: design)
-    }
-
-    func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
-        if self == .fast {
-            let name: String
-            if weight.rawValue >= UIFont.Weight.bold.rawValue { name = "AvenirNext-Bold" }
-            else if weight.rawValue >= UIFont.Weight.semibold.rawValue { name = "AvenirNext-DemiBold" }
-            else { name = "AvenirNext-Medium" }
-            return UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
-        }
-        if self == .monospaced {
-            return UIFont.monospacedSystemFont(ofSize: size, weight: weight)
-        }
-        let base = UIFont.systemFont(ofSize: size, weight: weight)
-        let systemDesign: UIFontDescriptor.SystemDesign = self == .rounded ? .rounded : .serif
-        guard let descriptor = base.fontDescriptor.withDesign(systemDesign) else { return base }
-        return UIFont(descriptor: descriptor, size: size)
     }
 }
 

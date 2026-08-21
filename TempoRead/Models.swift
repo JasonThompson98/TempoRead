@@ -41,7 +41,7 @@ enum ReaderTheme: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum ReaderFont: String, CaseIterable, Identifiable {
+enum ReaderFont: String, CaseIterable, Identifiable, Hashable {
     case fast = "Fast Sans"
     case rounded = "Rounded"
     case serif = "Serif"

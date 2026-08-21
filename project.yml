@@ -29,6 +29,16 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: TempoRead/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  TempoReadTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - TempoReadTests
+    dependencies:
+      - target: TempoRead
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
 
 schemes:
   TempoRead:
@@ -39,3 +49,6 @@ schemes:
       config: Debug
     archive:
       config: Release
+    test:
+      targets:
+        - TempoReadTests
