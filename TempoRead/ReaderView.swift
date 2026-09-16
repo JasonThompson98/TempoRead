@@ -893,14 +893,6 @@ private struct ReaderWordText: View {
     let characterSpacing: Double
 
     var body: some View {
-        let measuredSize = ReaderTextMetrics.glyphSize(
-            for: token,
-            fontSize: fontSize,
-            font: font,
-            boldText: boldText,
-            fastPrefix: fastPrefix,
-            characterSpacing: characterSpacing
-        )
         Text(ReaderTextStyler.word(
             token,
             fontSize: fontSize,
@@ -909,8 +901,7 @@ private struct ReaderWordText: View {
             fastPrefix: fastPrefix
         ))
         .tracking(characterSpacing)
-        .lineLimit(1)
-        .frame(width: measuredSize.width, height: measuredSize.height, alignment: .leading)
+        .fixedSize(horizontal: true, vertical: true)
         .padding(.vertical, ReaderTextMetrics.verticalPadding)
     }
 }
@@ -1031,6 +1022,7 @@ private struct BookReaderPane: View {
     private var wordSpacing: Double { style.wordSpacing }
     private var justified: Bool { style.justified }
     private var fastPrefix: Bool { style.fastPrefix }
+    private var contentBottomPadding: CGFloat { CGFloat(bottomPadding) + ReaderPageLayout.footerClearance }
 
     var body: some View {
         let annotations = store.annotations(for: engine.bookID)
@@ -1077,7 +1069,7 @@ private struct BookReaderPane: View {
                     }
                     .padding(.horizontal, margin)
                     .padding(.top, 16)
-                    .padding(.bottom, bottomPadding)
+                    .padding(.bottom, contentBottomPadding)
                 }
                 .coordinateSpace(name: "book-scroll")
                 .onAppear {
@@ -1131,7 +1123,7 @@ private struct BookReaderPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, margin)
                 .padding(.top, 16)
-                .padding(.bottom, bottomPadding)
+                .padding(.bottom, contentBottomPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .tag(page)
             }
@@ -1245,6 +1237,7 @@ private struct GuidedReaderPane: View {
     private var wordSpacing: Double { style.wordSpacing }
     private var justified: Bool { style.justified }
     private var fastPrefix: Bool { style.fastPrefix }
+    private var contentBottomPadding: CGFloat { CGFloat(bottomPadding) + ReaderPageLayout.footerClearance }
 
     var body: some View {
         GeometryReader { geometry in
@@ -1267,7 +1260,7 @@ private struct GuidedReaderPane: View {
                 }
                 .padding(.horizontal, margin)
                 .padding(.top, 16)
-                .padding(.bottom, bottomPadding)
+                .padding(.bottom, contentBottomPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .id("\(engine.currentChapterRange.lowerBound)-\(page)")
 

@@ -71,6 +71,16 @@ Assert-SourceMatch $readerEngine 'func setReaderActive\(_ active: Bool\)' `
     'Book reading time must exclude time while the app is inactive.'
 Assert-SourceDoesNotMatch $readerView 'proposal\.width \?\? \.infinity' `
     'Word wrapping must never measure at infinite width and then place at finite width.'
+$readerWordText = [regex]::Match(
+    $readerView,
+    'private struct ReaderWordText: View[\s\S]*?private struct ReaderPhraseText: View'
+).Value
+Assert-SourceDoesNotMatch $readerWordText '\.frame\(width:\s*measuredSize\.width' `
+    'Reader words must use their rendered SwiftUI intrinsic width; a separately measured fixed width clips or overlaps italic and mixed-weight text.'
+Assert-SourceDoesNotMatch $readerWordText '\.lineLimit\(' `
+    'Reader words must never truncate imported text with synthetic ellipses.'
+Assert-SourceMatch $readerWordText '\.fixedSize\(horizontal:\s*true,\s*vertical:\s*true\)' `
+    'Reader words must expose their full rendered intrinsic size to the wrapping layout.'
 Assert-SourceMatch $models 'struct ChapterReadingMetrics' `
     'Chapter-level reading metrics must have a stable saved-data representation.'
 Assert-SourceMatch $models 'var chapterStartWordIndex: Int\?' `
@@ -103,6 +113,12 @@ Assert-SourceMatch $readerPageLayout 'let bottomPadding: CGFloat' `
     'Viewport pagination must cache separately for each bottom-padding value.'
 Assert-SourceMatch $readerPageLayout 'viewportHeight - topPadding - bottomPadding' `
     'Viewport page capacity must be recalculated from the selected bottom padding.'
+Assert-SourceMatch $readerPageLayout 'static let footerClearance: CGFloat' `
+    'Reader pagination must reserve a dedicated clearance for the persistent page footer.'
+Assert-SourceMatch $readerPageLayout 'bottomPadding:\s*bottomPadding \+ ReaderPageLayout\.footerClearance' `
+    'The pagination viewport must exclude the same footer clearance used by rendering.'
+Assert-SourceMatch $readerView 'private var contentBottomPadding: CGFloat \{ CGFloat\(bottomPadding\) \+ ReaderPageLayout\.footerClearance \}' `
+    'Reader content must stay above the persistent page footer even when user bottom padding is zero.'
 Assert-SourceMatch $readerView 'ReaderPageLayout\.lines\(' `
     'On-screen word placement must use the shared reader line-layout module.'
 Assert-SourceMatch $readerPageLayout 'let result = lines\(' `

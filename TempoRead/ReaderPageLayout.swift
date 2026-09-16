@@ -22,7 +22,7 @@ struct ReaderPageStyle: Hashable {
             boldText: boldText,
             horizontalMargin: margin,
             topPadding: 16,
-            bottomPadding: bottomPadding,
+            bottomPadding: bottomPadding + ReaderPageLayout.footerClearance,
             lineSpacing: lineSpacing,
             characterSpacing: characterSpacing,
             wordSpacing: wordSpacing,
@@ -36,6 +36,9 @@ struct ReaderPageStyle: Hashable {
 /// The single layout seam for reading text. Pagination and on-screen placement both
 /// consume this module so a typography or spacing change cannot make them disagree.
 enum ReaderPageLayout {
+    /// Space occupied by the persistent relative-page footer overlay.
+    static let footerClearance: CGFloat = 28
+
     struct Configuration: Hashable {
         let viewportWidth: CGFloat
         let viewportHeight: CGFloat
