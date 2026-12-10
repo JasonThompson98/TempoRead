@@ -171,7 +171,7 @@ struct LibraryView: View {
         let metrics = store.aggregateMetrics
         return HStack(spacing: 10) {
             MetricCard(title: "Playback WPM", value: metrics.playback.paceLabel, systemImage: "gauge.with.dots.needle.67percent")
-            MetricCard(title: "Words read", value: metrics.totalWords.formatted(), systemImage: "text.word.spacing")
+            MetricCard(title: "Playback words", value: metrics.playback.words.formatted(), systemImage: "text.word.spacing")
         }
     }
 
