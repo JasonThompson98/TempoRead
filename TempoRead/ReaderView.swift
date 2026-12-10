@@ -1380,10 +1380,7 @@ private struct WordWrapLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) -> CGSize {
-        // The frame around each use normally supplies a finite proposal. A conservative
-        // phone-column fallback prevents measuring as one line and then wrapping at placement.
-        let measurementWidth = max(1, proposal.width ?? 320)
-        return layout(subviews: subviews, width: measurementWidth).size
+        layout(subviews: subviews, proposal: proposal).size
     }
 
     func placeSubviews(
@@ -1392,7 +1389,9 @@ private struct WordWrapLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) {
-        let result = layout(subviews: subviews, width: bounds.width)
+        // The reported text width can be slightly smaller than the width needed to fit
+        // the same words again. Keep the line breaks used to reserve the paragraph height.
+        let result = layout(subviews: subviews, proposal: proposal)
         for (index, point) in result.positions.enumerated() {
             subviews[index].place(
                 at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y),
@@ -1402,7 +1401,7 @@ private struct WordWrapLayout: Layout {
         }
     }
 
-    private func layout(subviews: Subviews, width: CGFloat) -> ReaderPageLayout.Lines {
+    private func layout(subviews: Subviews, proposal: ProposedViewSize) -> ReaderPageLayout.Lines {
         ReaderPageLayout.lines(
             items: subviews.indices.map { index in
                 ReaderPageLayout.Item(
@@ -1411,7 +1410,7 @@ private struct WordWrapLayout: Layout {
                     attachesToPrevious: subviews[index][AttachesToPreviousLayoutKey.self]
                 )
             },
-            width: width,
+            width: proposal.width ?? 320,
             horizontalSpacing: horizontalSpacing,
             verticalSpacing: verticalSpacing,
             firstLineIndent: firstLineIndent,

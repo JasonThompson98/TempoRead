@@ -71,6 +71,14 @@ Assert-SourceMatch $readerEngine 'func setReaderActive\(_ active: Bool\)' `
     'Book reading time must exclude time while the app is inactive.'
 Assert-SourceDoesNotMatch $readerView 'proposal\.width \?\? \.infinity' `
     'Word wrapping must never measure at infinite width and then place at finite width.'
+$wordWrapLayout = [regex]::Match(
+    $readerView,
+    'private struct WordWrapLayout: Layout[\s\S]*?private struct ReaderNavigationSheet'
+).Value
+Assert-SourceMatch $wordWrapLayout 'func sizeThatFits\([\s\S]*?layout\(subviews: subviews, proposal: proposal\)\.size' `
+    'Word wrapping must measure paragraph height using the parent proposal.'
+Assert-SourceMatch $wordWrapLayout 'func placeSubviews\([\s\S]*?let result = layout\(subviews: subviews, proposal: proposal\)' `
+    'Word placement must use the same width proposal so a late wrap cannot overlap the next paragraph.'
 $readerWordText = [regex]::Match(
     $readerView,
     'private struct ReaderWordText: View[\s\S]*?private struct ReaderPhraseText: View'
