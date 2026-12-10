@@ -9,10 +9,6 @@ struct StatsView: View {
     @State private var showLifetimeResetConfirmation = false
 
     private var todayMinutes: Double { store.readingSeconds(on: Date()) / 60 }
-    private var timeSaved: Double {
-        let baselineSeconds = Double(store.aggregateMetrics.totalWords) / 250 * 60
-        return max(0, baselineSeconds - store.aggregateMetrics.totalSeconds)
-    }
     private var finishedThisYear: Int {
         let calendar = Calendar.current
         return store.books.filter { book in
@@ -51,11 +47,14 @@ struct StatsView: View {
                 .padding(.horizontal)
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                    MetricCard(title: "Average WPM", value: "\(m.averageWPM)", systemImage: "speedometer")
-                    MetricCard(title: "Words read", value: m.totalWords.formatted(), systemImage: "text.word.spacing")
-                    MetricCard(title: "Pages read", value: Int(m.pagesRead.rounded(.down)).formatted(), systemImage: "book.pages")
+                    MetricCard(title: "Playback WPM", value: m.playback.paceLabel, systemImage: "speedometer")
+                    MetricCard(title: "Playback words", value: m.playback.words.formatted(), systemImage: "text.word.spacing")
+                    MetricCard(title: "Estimated Book words", value: m.estimatedBookWords.formatted(), systemImage: "book")
+                    MetricCard(title: "Playback pages (est.)", value: (m.playback.words / 250).formatted(), systemImage: "book.pages")
                     MetricCard(title: "Reading time", value: m.totalSeconds.shortDuration, systemImage: "clock")
-                    MetricCard(title: "Time saved vs 250 WPM", value: timeSaved.shortDuration, systemImage: "hourglass.bottomhalf.filled")
+                    let baselineSeconds = Double(m.playback.words) / 250 * 60
+                    let timeSaved = max(0, baselineSeconds - m.playback.seconds)
+                    MetricCard(title: "Playback time saved vs 250 WPM", value: timeSaved.shortDuration, systemImage: "hourglass.bottomhalf.filled")
                 }
                 .padding()
 
@@ -90,7 +89,13 @@ struct StatsView: View {
                                 Spacer()
                                 VStack(alignment: .trailing) {
                                     Text(session.readingSeconds.shortDuration).font(.subheadline.bold())
-                                    Text("\(session.averageWPM) WPM").font(.caption).foregroundStyle(.secondary)
+                                    if session.mode.isSpeedReading {
+                                        Text(session.playback.paceLabel).font(.caption).foregroundStyle(.secondary)
+                                    } else if let estimate = session.bookReadingEstimate {
+                                        Text("\(estimate.words.formatted()) est. Book words")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                             .padding(12)
@@ -106,11 +111,22 @@ struct StatsView: View {
                         ForEach(store.books) { book in
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
+                                    let metrics = store.readingMetrics(for: book.id)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(book.title).font(.headline).lineLimit(1)
-                                        Text("\(book.averageWPM) WPM • \(book.readingSeconds.shortDuration) • \(book.progressPercent)%")
+                                        Text("\(book.readingSeconds.shortDuration) • \(book.progressPercent)%")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
+                                        if metrics.playback.averageWPM > 0 {
+                                            Text("Playback \(metrics.playback.paceLabel)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if metrics.estimatedBookWords > 0 {
+                                            Text("\(metrics.estimatedBookWords.formatted()) est. Book words")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     Spacer()
                                     ProgressRing(progress: book.progress, size: 48)
@@ -124,7 +140,12 @@ struct StatsView: View {
                                             .font(.caption)
                                             .lineLimit(1)
                                         Spacer()
-                                        Text("\(chapter.averageWPM) WPM • \(chapter.readingSeconds.shortDuration)")
+                                        if chapter.playback.averageWPM > 0 {
+                                            Text("Playback \(chapter.playback.paceLabel)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(chapter.readingSeconds.shortDuration)
                                             .font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }

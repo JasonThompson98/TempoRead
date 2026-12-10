@@ -5,6 +5,13 @@ import AVFoundation
 import MediaPlayer
 
 struct ReaderView: View {
+    private enum Sheet: Hashable, Identifiable {
+        case speed, details, navigation, appearance
+        case annotation(ClosedRange<Int>)
+
+        var id: Self { self }
+    }
+
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -22,7 +29,9 @@ struct ReaderView: View {
     @AppStorage("readerJustified") private var readerJustified = false
     @AppStorage("readerBoldText") private var readerBoldText = false
     @AppStorage("readerFastPrefix") private var readerFastPrefix = false
-    @AppStorage("bookFlow") private var bookFlow = "scroll"
+    @AppStorage("bookFlow") private var bookFlow = BookFlow.scroll
+    @AppStorage("bookReadingPace") private var bookReadingPace = 250
+    @AppStorage("calibrateBookReadingPace") private var calibrateBookReadingPace = true
     @AppStorage("readerBrightness") private var readerBrightness = 1.0
     @AppStorage("guideDimAmount") private var guideDimAmount = 0.55
     @AppStorage("readerOrientationLock") private var orientationLockName = ReaderOrientationLock.system.rawValue
@@ -38,15 +47,15 @@ struct ReaderView: View {
 
     let bookID: UUID
     @StateObject private var holder = EngineHolder()
-    @State private var showSpeed = false
-    @State private var showInfo = false
-    @State private var showNavigation = false
-    @State private var showAppearance = false
-    @State private var annotationIndex: Int?
+    @State private var sheet: Sheet?
+    @State private var textSelection: BookTextSelection?
     @State private var loadError: String?
     @State private var showBookStatsResetConfirmation = false
 
     private var theme: ReaderTheme { ReaderTheme(rawValue: themeName) ?? .system }
+    private var effectiveBookReadingPace: Int {
+        calibrateBookReadingPace ? store.calibratedBookPace(fallback: bookReadingPace) : bookReadingPace
+    }
     private var readerFont: ReaderFont { ReaderFont(rawValue: fontName) ?? .fast }
     private var orientationLock: ReaderOrientationLock {
         ReaderOrientationLock(rawValue: orientationLockName) ?? .system
@@ -88,10 +97,6 @@ struct ReaderView: View {
             }
         }
         .task { loadEngine() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active { holder.engine?.pause() }
-            holder.engine?.setReaderActive(phase == .active)
-        }
         .onAppear { applyOrientationLock(orientationLock) }
         .onChange(of: orientationLockName) { _, _ in applyOrientationLock(orientationLock) }
         .onDisappear {
@@ -111,15 +116,17 @@ struct ReaderView: View {
     private func reader(engine: ReaderEngine, book: BookRecord) -> some View {
         ZStack {
             Group {
-                if engine.mode == .book {
+                switch engine.mode {
+                case .book:
                     BookReaderPane(
                         engine: engine,
                         style: pageStyle,
                         flow: bookFlow,
+                        pace: effectiveBookReadingPace,
                         foreground: theme.foregroundColor,
-                        annotationIndex: $annotationIndex
+                        textSelection: $textSelection
                     )
-                } else if engine.mode == .rsvp {
+                case .rsvp:
                     RSVPReaderPane(
                         engine: engine,
                         fontSize: rsvpFontSize,
@@ -127,7 +134,7 @@ struct ReaderView: View {
                         characterSpacing: readerCharacterSpacing,
                         fastPrefix: readerFastPrefix
                     )
-                } else if engine.mode == .phrase {
+                case .phrase:
                     PhraseReaderPane(
                         engine: engine,
                         fontSize: rsvpFontSize,
@@ -135,7 +142,7 @@ struct ReaderView: View {
                         characterSpacing: readerCharacterSpacing,
                         fastPrefix: readerFastPrefix
                     )
-                } else {
+                case .guided:
                     GuidedReaderPane(
                         engine: engine,
                         style: pageStyle,
@@ -146,15 +153,30 @@ struct ReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .highPriorityGesture(
-                readerTapGesture(engine: engine)
+                readerTapGesture(engine: engine),
+                including: engine.mode == .book ? .subviews : .all
             )
-            if engine.showControls {
+            .simultaneousGesture(
+                readerTapGesture(engine: engine),
+                including: engine.mode == .book && textSelection == nil ? .all : .subviews
+            )
+            if engine.mode == .book, let textSelection {
+                VStack {
+                    selectionControls(engine: engine, selection: textSelection)
+                    Spacer(minLength: 0)
+                }
+                .zIndex(2)
+            } else if engine.showControls {
                 readerChrome(engine: engine, book: book)
                     .transition(.opacity)
                     .zIndex(2)
             }
         }
         .environmentObject(engine)
+        .onChange(of: engine.mode) { _, _ in textSelection = nil }
+        .onChange(of: scenePhase == .active && (engine.mode != .book || sheet == nil), initial: true) { _, active in
+            engine.setReaderActive(active)
+        }
         .background {
             HardwareVolumeWPMControl { delta in
                 guard scenePhase == .active else { return }
@@ -162,23 +184,51 @@ struct ReaderView: View {
             }
             .frame(width: 1, height: 1)
         }
-        .sheet(isPresented: $showSpeed) { speedSheet(engine: engine) }
-        .sheet(isPresented: $showInfo) { bookInfo(book: book, engine: engine) }
-        .sheet(isPresented: $showNavigation) { ReaderNavigationSheet(engine: engine) }
-        .sheet(isPresented: $showAppearance) { appearanceSheet(engine: engine) }
-        .sheet(isPresented: Binding(
-            get: { annotationIndex != nil },
-            set: { if !$0 { annotationIndex = nil } }
-        )) {
-            if let index = annotationIndex { AnnotationSheet(engine: engine, wordIndex: index) }
+        .sheet(item: $sheet) { presented in
+            switch presented {
+            case .speed: speedSheet(engine: engine)
+            case .details: bookInfo(book: book, engine: engine)
+            case .navigation: ReaderNavigationSheet(engine: engine)
+            case .appearance: appearanceSheet(engine: engine)
+            case .annotation(let range): AnnotationSheet(engine: engine, range: range)
+            }
         }
+    }
+
+    private func selectionControls(engine: ReaderEngine, selection: BookTextSelection) -> some View {
+        VStack(spacing: 4) {
+            Text("Tap another word to extend the selection")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Cancel") { textSelection = nil }
+                Spacer()
+                Button("Annotate") {
+                    sheet = .annotation(selection.range)
+                    textSelection = nil
+                }
+                Button("Highlight") {
+                    store.addAnnotation(
+                        bookID: engine.bookID,
+                        kind: .highlight,
+                        range: selection.range,
+                        excerpt: engine.excerpt(for: selection.range)
+                    )
+                    textSelection = nil
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
     }
 
     private func readerChrome(engine: ReaderEngine, book: BookRecord) -> some View {
         VStack(spacing: 0) {
             topBar(engine: engine, book: book)
             Spacer(minLength: 0)
-            bottomControls(engine: engine, book: book)
+            bottomControls(engine: engine)
         }
         .allowsHitTesting(true)
     }
@@ -203,10 +253,12 @@ struct ReaderView: View {
     }
 
     private func topBar(engine: ReaderEngine, book: BookRecord) -> some View {
-        let collectedWPM = engine.mode == .book ? effectiveBookWPM(book: book, engine: engine) : engine.wpm
-        let chapterWPM = collectedWPM > 0 ? collectedWPM : engine.wpm
         let pages = engine.chapterPagesRemaining
         let pageLabel = "\(pages) \(pages == 1 ? "page" : "pages")"
+        let chapterLabel = "\(engine.currentChapter?.title ?? "Reading") • \(pageLabel)"
+        let detail = engine.mode.isSpeedReading
+            ? "\(chapterLabel) • \(engine.chapterTimeRemainingLabel(atWPM: engine.wpm))"
+            : chapterLabel
         return HStack(spacing: 10) {
             Button {
                 closeReader(engine)
@@ -218,13 +270,13 @@ struct ReaderView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(book.title).font(.headline).lineLimit(1)
-                Text("\(engine.currentChapter?.title ?? "Reading") • \(pageLabel) • \(engine.chapterTimeRemainingLabel(atWPM: chapterWPM))")
+                Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer()
-            Button { showNavigation = true } label: {
+            Button { sheet = .navigation } label: {
                 Image(systemName: "list.bullet")
                     .frame(width: 32, height: 36)
             }
@@ -234,8 +286,8 @@ struct ReaderView: View {
                 Button { engine.navigateForward() } label: { Label("Return Forward", systemImage: "arrow.uturn.forward") }
                     .disabled(!engine.canNavigateForward)
                 Button { addBookmark(engine: engine) } label: { Label("Add Bookmark", systemImage: "bookmark") }
-                Button { showAppearance = true } label: { Label("Themes & Settings", systemImage: "textformat.size") }
-                Button { showInfo = true } label: { Label("Book Details", systemImage: "info.circle") }
+                Button { sheet = .appearance } label: { Label("Themes & Settings", systemImage: "textformat.size") }
+                Button { sheet = .details } label: { Label("Book Details", systemImage: "info.circle") }
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .frame(width: 32, height: 36)
@@ -252,7 +304,7 @@ struct ReaderView: View {
         dismiss()
     }
 
-    private func bottomControls(engine: ReaderEngine, book: BookRecord) -> some View {
+    private func bottomControls(engine: ReaderEngine) -> some View {
         VStack(spacing: 8) {
             Picker("Mode", selection: $holder.modeBinding) {
                 ForEach(ReadingMode.allCases) { mode in Text(mode.shortLabel).tag(mode) }
@@ -280,7 +332,7 @@ struct ReaderView: View {
                     .accessibilityLabel("Forward 25 words")
 
                     Spacer()
-                    Button { showSpeed = true } label: {
+                    Button { sheet = .speed } label: {
                         Text("\(engine.wpm) WPM")
                             .font(.caption.monospacedDigit())
                             .padding(.horizontal, 10)
@@ -288,19 +340,15 @@ struct ReaderView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    Button { showAppearance = true } label: {
+                    Button { sheet = .appearance } label: {
                         Image(systemName: "textformat.size").frame(width: 34, height: 34)
                     }
                 }
             } else {
-                let readingWPM = effectiveBookWPM(book: book, engine: engine)
                 HStack {
-                    Text("\(readingWPM > 0 ? readingWPM.formatted() : "—") WPM")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
                     Spacer()
                     Button { addBookmark(engine: engine) } label: { Image(systemName: "bookmark") }
-                    Button { showAppearance = true } label: { Image(systemName: "textformat.size") }
+                    Button { sheet = .appearance } label: { Image(systemName: "textformat.size") }
                 }
                 .frame(height: 32)
             }
@@ -308,13 +356,6 @@ struct ReaderView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial)
-    }
-
-    private func effectiveBookWPM(book: BookRecord, engine: ReaderEngine) -> Int {
-        let words = book.totalWordsTraversed + engine.currentSessionWordsRead
-        let seconds = book.readingSeconds + engine.currentSessionReadingSeconds
-        guard seconds > 1 else { return 0 }
-        return Int((Double(words) / seconds * 60).rounded())
     }
 
     private func changeWPM(_ engine: ReaderEngine, by delta: Int) {
@@ -434,14 +475,23 @@ struct ReaderView: View {
                 }
                 Section("Book navigation") {
                     Picker("Reading flow", selection: $bookFlow) {
-                        Label("Scroll", systemImage: "scroll").tag("scroll")
-                        Label("Pages", systemImage: "book.pages").tag("pages")
+                        Label("Scroll", systemImage: "scroll").tag(BookFlow.scroll)
+                        Label("Pages", systemImage: "book.pages").tag(BookFlow.pages)
                     }
                     .pickerStyle(.segmented)
                     Picker("Orientation", selection: $orientationLockName) {
                         ForEach(ReaderOrientationLock.allCases) { option in Text(option.rawValue).tag(option.rawValue) }
                     }
                     .pickerStyle(.segmented)
+                }
+                Section {
+                    Stepper("Starting pace: \(bookReadingPace) WPM", value: $bookReadingPace, in: 50...600, step: 10)
+                    Toggle("Calibrate Book pace", isOn: $calibrateBookReadingPace)
+                    LabeledContent("Pace used", value: "\(effectiveBookReadingPace) WPM")
+                } header: {
+                    Text("Book word estimates")
+                } footer: {
+                    Text("Visible words qualify after the time it would take to read them at three times this pace, with a three-second minimum.")
                 }
                 Section("Speed reading") {
                     Picker("Pacing", selection: $pacingPresetName) {
@@ -507,7 +557,7 @@ struct ReaderView: View {
             }
             .navigationTitle("Themes & Settings")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showAppearance = false } } }
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { sheet = nil } } }
         }
     }
 
@@ -554,7 +604,7 @@ struct ReaderView: View {
         readerBoldText = false
         readerFastPrefix = false
         readerBrightness = 1
-        bookFlow = "scroll"
+        bookFlow = .scroll
         guideDimAmount = 0.55
         orientationLockName = ReaderOrientationLock.system.rawValue
     }
@@ -618,7 +668,7 @@ struct ReaderView: View {
             .padding(24)
             .navigationTitle("Reading pace")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showSpeed = false } } }
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { sheet = nil } } }
         }
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
@@ -626,32 +676,40 @@ struct ReaderView: View {
 
     private func bookInfo(book: BookRecord, engine: ReaderEngine) -> some View {
         NavigationStack {
-            let readingWPM = effectiveBookWPM(book: book, engine: engine)
-            let readingSeconds = book.readingSeconds + engine.currentSessionReadingSeconds
+            let metrics = store.readingMetrics(for: book.id)
+            let playback = metrics.playback
+            let readingSeconds = metrics.totalSeconds + engine.unrecordedReadingSeconds
             let chapters = store.chapterMetrics(for: book.id)
             List {
                 Section("Progress") {
                     LabeledContent("Through book", value: "\(book.progressPercent)%")
-                    LabeledContent("Words read", value: book.totalWordsTraversed.formatted())
                     LabeledContent("Current word", value: "\(engine.currentIndex.formatted()) of \(book.totalWords.formatted())")
-                    LabeledContent("Pages read", value: String(format: "%.1f of %d", book.pagesRead, book.pageCount))
                 }
                 Section("Lifetime metrics") {
-                    LabeledContent("Average WPM", value: readingWPM > 0 ? "\(readingWPM)" : "—")
                     LabeledContent("Time spent", value: readingSeconds.shortDuration)
-                    LabeledContent(
-                        "Estimated time left",
-                        value: "\(engine.estimatedMinutesRemaining(atWPM: readingWPM)) min"
-                    )
+                    LabeledContent("Estimated Book words", value: metrics.estimatedBookWords.formatted())
+                    LabeledContent("Playback words", value: playback.words.formatted())
+                    LabeledContent("Playback pace", value: playback.paceLabel)
+                    if playback.averageWPM > 0 {
+                        LabeledContent(
+                            "Time left at playback pace",
+                            value: "\(engine.estimatedMinutesRemaining(atWPM: playback.averageWPM)) min"
+                        )
+                    }
                 }
                 if !chapters.isEmpty {
                     Section("Chapters") {
                         ForEach(chapters) { chapter in
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(chapter.chapterTitle).font(.subheadline).lineLimit(1)
-                                Text("\(chapter.averageWPM) WPM • \(chapter.wordsRead.formatted()) words • \(chapter.readingSeconds.shortDuration)")
+                                Text(chapter.readingSeconds.shortDuration)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                if chapter.playback.words > 0 {
+                                    Text("Playback \(chapter.playback.paceLabel) • \(chapter.playback.words.formatted()) words")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
@@ -677,11 +735,11 @@ struct ReaderView: View {
             ) {
                 Button("Reset reading statistics", role: .destructive) {
                     store.resetReadingStats(for: book.id)
-                    engine.resetCurrentSessionStats()
+                    engine.resetCurrentSessionStats(bookPace: effectiveBookReadingPace)
                 }
                 Button("Cancel", role: .cancel) {}
             }
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showInfo = false } } }
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { sheet = nil } } }
         }
     }
 
@@ -1001,105 +1059,121 @@ private struct PhraseReaderPane: View {
     }
 }
 
+private struct BookTextSelection {
+    let anchor: Int
+    var end: Int
+
+    var range: ClosedRange<Int> { min(anchor, end)...max(anchor, end) }
+}
+
+private enum BookFlow: String {
+    case scroll, pages
+}
+
 private struct BookReaderPane: View {
-    @StateObject private var paginationCache = ReaderPaginator()
-    @State private var scrollPositionIsDrivingIndex = false
-    @State private var hasPositionedInitialScroll = false
-    @EnvironmentObject private var store: LibraryStore
-    @ObservedObject var engine: ReaderEngine
-    let style: ReaderPageStyle
-    let flow: String
-    let foreground: Color
-    @Binding var annotationIndex: Int?
+    private enum ScrollLanding {
+        case seeking(Int)
+        case reading(from: Int?)
 
-    private var fontSize: Double { style.fontSize }
-    private var font: ReaderFont { style.font }
-    private var boldText: Bool { style.boldText }
-    private var margin: Double { style.margin }
-    private var bottomPadding: Double { style.bottomPadding }
-    private var lineSpacing: Double { style.lineSpacing }
-    private var characterSpacing: Double { style.characterSpacing }
-    private var wordSpacing: Double { style.wordSpacing }
-    private var justified: Bool { style.justified }
-    private var fastPrefix: Bool { style.fastPrefix }
-    private var contentBottomPadding: CGFloat { CGFloat(bottomPadding) + ReaderPageLayout.footerClearance }
-
-    var body: some View {
-        let annotations = store.annotations(for: engine.bookID)
-        if flow == "pages" {
-            GeometryReader { geometry in
-                let pages = paginationCache.pages(
-                    for: engine,
-                    range: 0..<engine.tokens.count,
-                    configuration: pageConfiguration(size: geometry.size)
-                )
-                pagedReader(
-                    pages: pages,
-                    annotations: annotations,
-                    imageMaxHeight: min(190, geometry.size.height * 0.32)
-                )
-                .task(id: pages) { engine.setViewportPages(pages) }
-            }
-        } else {
-            scrollingReader(annotations: annotations)
+        var firstWord: Int? {
+            if case .reading(let word) = self { return word }
+            return nil
         }
     }
 
-    private func scrollingReader(annotations: [ReadingAnnotation]) -> some View {
+    @StateObject private var paginationCache = ReaderPaginator()
+    @State private var landing = ScrollLanding.seeking(0)
+    @State private var scrollRevision: Int?
+    @State private var visibleScrollWords: Set<Int> = []
+    @EnvironmentObject private var store: LibraryStore
+    @ObservedObject var engine: ReaderEngine
+    let style: ReaderPageStyle
+    let flow: BookFlow
+    let pace: Int
+    let foreground: Color
+    @Binding var textSelection: BookTextSelection?
+
+    private var contentBottomPadding: CGFloat { CGFloat(style.bottomPadding) + ReaderPageLayout.footerClearance }
+
+    var body: some View {
+        let annotations = store.annotations(for: engine.bookID)
         GeometryReader { geometry in
             let pages = paginationCache.pages(
-                for: engine,
-                range: 0..<engine.tokens.count,
-                configuration: pageConfiguration(size: geometry.size)
+                for: engine, range: 0..<engine.tokens.count, configuration: style.configuration(viewportSize: geometry.size)
             )
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: lineSpacing * 1.5) {
-                        ForEach(engine.contentBlocks(in: 0..<engine.tokens.count)) { block in
-                            contentBlock(block, annotations: annotations, imageMaxHeight: 320)
-                                .background {
-                                    GeometryReader { blockGeometry in
-                                        Color.clear.preference(
-                                            key: BookScrollPositionKey.self,
-                                            value: [blockAnchor(block): blockGeometry.frame(in: .named("book-scroll")).midY]
-                                        )
-                                    }
-                                }
-                        }
-                    }
-                    .padding(.horizontal, margin)
-                    .padding(.top, 16)
-                    .padding(.bottom, contentBottomPadding)
-                }
-                .coordinateSpace(name: "book-scroll")
-                .onAppear {
-                    proxy.scrollTo(engine.currentIndex, anchor: .center)
-                    DispatchQueue.main.async { hasPositionedInitialScroll = true }
-                }
-                .onChange(of: engine.currentIndex) { _, index in
-                    guard !scrollPositionIsDrivingIndex else { return }
-                    hasPositionedInitialScroll = false
-                    proxy.scrollTo(index, anchor: .center)
-                    DispatchQueue.main.async { hasPositionedInitialScroll = true }
-                }
-                .onPreferenceChange(BookScrollPositionKey.self) { positions in
-                    guard hasPositionedInitialScroll,
-                          let closest = positions.min(by: {
-                              abs($0.value - geometry.size.height / 2) < abs($1.value - geometry.size.height / 2)
-                          })?.key else { return }
-                    scrollPositionIsDrivingIndex = true
-                    engine.trackBookPosition(at: closest)
-                    DispatchQueue.main.async { scrollPositionIsDrivingIndex = false }
+            Group {
+                switch flow {
+                case .pages:
+                    pagedReader(pages: pages, annotations: annotations, imageMaxHeight: min(190, geometry.size.height * 0.32))
+                case .scroll:
+                    scrollingReader(annotations: annotations, viewportHeight: geometry.size.height - ReaderPageLayout.footerClearance)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                relativePageFooter(
-                    current: pageIndex(containing: engine.currentIndex, in: pages) + 1,
-                    total: max(pages.count, 1)
-                )
+                relativePageFooter(current: pageIndex(containing: engine.currentIndex, in: pages) + 1, total: max(pages.count, 1))
             }
             .task(id: pages) { engine.setViewportPages(pages) }
         }
+    }
+
+    private func scrollingReader(annotations: [ReadingAnnotation], viewportHeight: CGFloat) -> some View {
+        let blocks = engine.contentBlocks(in: 0..<engine.tokens.count)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: style.lineSpacing * 1.5) {
+                    ForEach(blocks) { block in
+                        contentBlock(block, annotations: annotations, imageMaxHeight: 320, scrollViewportHeight: viewportHeight)
+                            .id(block.id)
+                    }
+                }
+                .padding(.horizontal, style.margin)
+                .padding(.top, 16)
+                .padding(.bottom, contentBottomPadding)
+            }
+            .coordinateSpace(name: "book-scroll")
+            .onChange(of: engine.bookNavigationRevision, initial: true) { _, revision in
+                positionScroll(revision: revision, blocks: blocks, proxy: proxy)
+            }
+            .onPreferenceChange(BookVisibleWordsKey.self) { visible in
+                visibleScrollWords = visible
+                showScrollingBookWords(visible)
+            }
+        }
+    }
+
+    private func positionScroll(revision: Int, blocks: [ReaderContentBlock], proxy: ScrollViewProxy) {
+        let index = engine.currentIndex
+        landing = .seeking(index)
+        // A distant word belongs to a paragraph the lazy stack may not have built yet.
+        if let block = blocks.first(where: { block in
+            guard case .text(_, let words) = block else { return false }
+            return words.contains(index)
+        }) {
+            proxy.scrollTo(block.id, anchor: .top)
+        }
+        DispatchQueue.main.async {
+            guard engine.bookNavigationRevision == revision else { return }
+            proxy.scrollTo(index, anchor: .center)
+            scrollRevision = revision
+            showScrollingBookWords(visibleScrollWords)
+        }
+    }
+
+    private func showScrollingBookWords(_ visible: Set<Int>) {
+        guard scrollRevision == engine.bookNavigationRevision else { return }
+        let centerWord: Int?
+        switch landing {
+        case .seeking(let word):
+            guard visible.contains(word) else { return }
+            landing = .reading(from: word)
+            centerWord = nil
+        case .reading(let word):
+            if let word, !visible.isEmpty, !visible.contains(word) { landing = .reading(from: nil) }
+            let ordered = visible.sorted()
+            centerWord = ordered.isEmpty ? nil : ordered[ordered.count / 2]
+        }
+        engine.showBookWords(visible.filter { $0 >= (landing.firstWord ?? 0) }, pace: pace)
+        if let centerWord { engine.trackBookScroll(centerWord: centerWord) }
     }
 
     private func pagedReader(
@@ -1107,7 +1181,10 @@ private struct BookReaderPane: View {
         annotations: [ReadingAnnotation],
         imageMaxHeight: CGFloat
     ) -> some View {
-        TabView(selection: Binding(
+        let currentPage = pages.isEmpty ? 0..<0 : pages[pageIndex(containing: engine.currentIndex, in: pages)]
+        let firstEligible = min(max(engine.currentIndex, currentPage.lowerBound), currentPage.upperBound)
+        let visibleWords = firstEligible..<currentPage.upperBound
+        return TabView(selection: Binding(
             get: { pageIndex(containing: engine.currentIndex, in: pages) },
             set: { page in
                 guard pages.indices.contains(page) else { return }
@@ -1115,13 +1192,13 @@ private struct BookReaderPane: View {
             }
         )) {
             ForEach(pages.indices, id: \.self) { page in
-                VStack(alignment: .leading, spacing: lineSpacing * 1.5) {
+                VStack(alignment: .leading, spacing: style.lineSpacing * 1.5) {
                     ForEach(engine.contentBlocks(in: pages[page])) { block in
                         contentBlock(block, annotations: annotations, imageMaxHeight: imageMaxHeight)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, margin)
+                .padding(.horizontal, style.margin)
                 .padding(.top, 16)
                 .padding(.bottom, contentBottomPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -1129,86 +1206,81 @@ private struct BookReaderPane: View {
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
-        .overlay(alignment: .bottomTrailing) {
-            relativePageFooter(
-                current: pageIndex(containing: engine.currentIndex, in: pages) + 1,
-                total: max(pages.count, 1)
-            )
+        .onChange(of: visibleWords, initial: true) { _, words in
+            engine.showBookWords(Set(words), pace: pace)
         }
     }
 
-    private func pageIndex(containing wordIndex: Int, in pages: [Range<Int>]) -> Int {
-        pages.firstIndex(where: { $0.contains(wordIndex) }) ?? max(pages.count - 1, 0)
-    }
-
-    private func pageConfiguration(size: CGSize) -> ReaderPageLayout.Configuration {
-        style.configuration(viewportSize: size)
-    }
-
-    @ViewBuilder
     private func contentBlock(
-        _ block: ReaderContentBlock,
-        annotations: [ReadingAnnotation],
-        imageMaxHeight: CGFloat
+        _ block: ReaderContentBlock, annotations: [ReadingAnnotation],
+        imageMaxHeight: CGFloat, scrollViewportHeight: CGFloat? = nil
     ) -> some View {
-        switch block {
-        case .text(_, let range):
-            WordWrapLayout(
-                horizontalSpacing: fontSize * 0.24 + wordSpacing,
-                verticalSpacing: lineSpacing,
-                firstLineIndent: paragraphIndent(for: range),
-                justified: justified
-            ) {
-                ForEach(range, id: \.self) { index in
-                    bookWord(at: index, annotations: annotations)
-                        .id(index)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .image(let image):
-            InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
+        readerBlock(block, engine: engine, style: style, imageMaxHeight: imageMaxHeight) { index in
+            bookWord(at: index, annotations: annotations, scrollViewportHeight: scrollViewportHeight)
         }
     }
 
-    private func paragraphIndent(for range: Range<Int>) -> CGFloat {
-        guard let first = range.first, engine.tokens[first].startsParagraph else { return 0 }
-        return CGFloat(fontSize * 1.5)
-    }
-
-    private func blockAnchor(_ block: ReaderContentBlock) -> Int {
-        switch block {
-        case .text(_, let range): return range.lowerBound
-        case .image(let image): return min(image.anchorWordIndex, max(engine.tokens.count - 1, 0))
-        }
-    }
-
-    private func bookWord(at index: Int, annotations: [ReadingAnnotation]) -> some View {
+    private func bookWord(
+        at index: Int, annotations: [ReadingAnnotation], scrollViewportHeight: CGFloat?
+    ) -> some View {
         let token = engine.tokens[index]
         return ReaderWordText(
             token: token,
-            fontSize: fontSize,
-            font: font,
-            boldText: boldText,
-            fastPrefix: fastPrefix,
-            characterSpacing: characterSpacing
+            fontSize: style.fontSize,
+            font: style.font,
+            boldText: style.boldText,
+            fastPrefix: style.fastPrefix,
+            characterSpacing: style.characterSpacing
         )
             .foregroundStyle(foreground)
             .background(annotationColor(at: index, annotations: annotations))
-            .onLongPressGesture { annotationIndex = index }
+            .background {
+                if let scrollViewportHeight {
+                    GeometryReader { geometry in
+                        let midY = geometry.frame(in: .named("book-scroll")).midY
+                        Color.clear.preference(
+                            key: BookVisibleWordsKey.self,
+                            value: midY >= 0 && midY < scrollViewportHeight ? [index] : []
+                        )
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                LongPressGesture().exclusively(before: TapGesture())
+                    .onEnded { gesture in
+                        switch gesture {
+                        case .first:
+                            textSelection = BookTextSelection(anchor: index, end: index)
+                        case .second:
+                            textSelection?.end = index
+                        }
+                    }
+            )
+            .accessibilityAction(named: Text(textSelection == nil ? "Select word" : "Extend selection")) {
+                if textSelection != nil {
+                    textSelection?.end = index
+                } else {
+                    textSelection = BookTextSelection(anchor: index, end: index)
+                }
+            }
             .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
     }
 
     private func annotationColor(at index: Int, annotations: [ReadingAnnotation]) -> Color {
-        annotations.contains { $0.kind != .bookmark && ($0.startWordIndex...$0.endWordIndex).contains(index) }
+        if textSelection?.range.contains(index) == true {
+            return Color.accentColor.opacity(0.35)
+        }
+        return annotations.contains { $0.kind != .bookmark && ($0.startWordIndex...$0.endWordIndex).contains(index) }
             ? Color.yellow.opacity(0.28) : Color.clear
     }
 }
 
-private struct BookScrollPositionKey: PreferenceKey {
-    static let defaultValue: [Int: CGFloat] = [:]
+private struct BookVisibleWordsKey: PreferenceKey {
+    static let defaultValue: Set<Int> = []
 
-    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    static func reduce(value: inout Set<Int>, nextValue: () -> Set<Int>) {
+        value.formUnion(nextValue())
     }
 }
 
@@ -1227,38 +1299,27 @@ private struct GuidedReaderPane: View {
     let style: ReaderPageStyle
     let dimAmount: Double
 
-    private var fontSize: Double { style.fontSize }
-    private var font: ReaderFont { style.font }
-    private var boldText: Bool { style.boldText }
-    private var margin: Double { style.margin }
-    private var bottomPadding: Double { style.bottomPadding }
-    private var lineSpacing: Double { style.lineSpacing }
-    private var characterSpacing: Double { style.characterSpacing }
-    private var wordSpacing: Double { style.wordSpacing }
-    private var justified: Bool { style.justified }
-    private var fastPrefix: Bool { style.fastPrefix }
-    private var contentBottomPadding: CGFloat { CGFloat(bottomPadding) + ReaderPageLayout.footerClearance }
+    private var contentBottomPadding: CGFloat { CGFloat(style.bottomPadding) + ReaderPageLayout.footerClearance }
 
     var body: some View {
         GeometryReader { geometry in
             let pages = paginationCache.pages(
                 for: engine,
-                configuration: pageConfiguration(size: geometry.size)
+                configuration: style.configuration(viewportSize: geometry.size)
             )
             let page = pageIndex(containing: engine.currentIndex, in: pages)
 
             ZStack(alignment: .bottomTrailing) {
-                VStack(alignment: .leading, spacing: lineSpacing * 1.5) {
+                VStack(alignment: .leading, spacing: style.lineSpacing * 1.5) {
                     if pages.indices.contains(page) {
                         ForEach(engine.contentBlocks(in: pages[page])) { block in
-                            guidedContentBlock(
-                                block,
-                                imageMaxHeight: min(190, geometry.size.height * 0.32)
-                            )
+                            readerBlock(block, engine: engine, style: style, imageMaxHeight: min(190, geometry.size.height * 0.32)) {
+                                guidedWord(at: $0)
+                            }
                         }
                     }
                 }
-                .padding(.horizontal, margin)
+                .padding(.horizontal, style.margin)
                 .padding(.top, 16)
                 .padding(.bottom, contentBottomPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -1281,53 +1342,48 @@ private struct GuidedReaderPane: View {
         }
     }
 
-    private func pageIndex(containing wordIndex: Int, in pages: [Range<Int>]) -> Int {
-        pages.firstIndex(where: { $0.contains(wordIndex) }) ?? max(pages.count - 1, 0)
-    }
-
-    private func pageConfiguration(size: CGSize) -> ReaderPageLayout.Configuration {
-        style.configuration(viewportSize: size)
-    }
-
-    @ViewBuilder
-    private func guidedContentBlock(_ block: ReaderContentBlock, imageMaxHeight: CGFloat) -> some View {
-        switch block {
-        case .text(_, let range):
-            WordWrapLayout(
-                horizontalSpacing: fontSize * 0.24 + wordSpacing,
-                verticalSpacing: lineSpacing,
-                firstLineIndent: paragraphIndent(for: range),
-                justified: justified
-            ) {
-                ForEach(range, id: \.self) { index in
-                    guidedWord(at: index)
-                        .id(index)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .image(let image):
-            InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
-        }
-    }
-
-    private func paragraphIndent(for range: Range<Int>) -> CGFloat {
-        guard let first = range.first, engine.tokens[first].startsParagraph else { return 0 }
-        return CGFloat(fontSize * 1.5)
-    }
-
     private func guidedWord(at index: Int) -> some View {
         let token = engine.tokens[index]
         let isFocused = index == engine.currentIndex
         return ReaderWordText(
             token: token,
-            fontSize: fontSize,
-            font: font,
-            boldText: boldText,
-            fastPrefix: fastPrefix,
-            characterSpacing: characterSpacing
+            fontSize: style.fontSize,
+            font: style.font,
+            boldText: style.boldText,
+            fastPrefix: style.fastPrefix,
+            characterSpacing: style.characterSpacing
         )
             .foregroundStyle(isFocused ? Color.black : Color.black.opacity(max(0.15, 1 - dimAmount)))
             .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
+    }
+}
+
+private func pageIndex(containing wordIndex: Int, in pages: [Range<Int>]) -> Int {
+    pages.firstIndex(where: { $0.contains(wordIndex) }) ?? max(pages.count - 1, 0)
+}
+
+@MainActor
+@ViewBuilder
+private func readerBlock<Word: View>(
+    _ block: ReaderContentBlock, engine: ReaderEngine, style: ReaderPageStyle,
+    imageMaxHeight: CGFloat, @ViewBuilder word: @escaping (Int) -> Word
+) -> some View {
+    switch block {
+    case .text(_, let range):
+        let indent = engine.tokens[range.lowerBound].startsParagraph ? style.fontSize * 1.5 : 0
+        WordWrapLayout(
+            horizontalSpacing: style.fontSize * 0.24 + style.wordSpacing,
+            verticalSpacing: style.lineSpacing,
+            firstLineIndent: CGFloat(indent),
+            justified: style.justified
+        ) {
+            ForEach(range, id: \.self) { index in
+                word(index).id(index)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    case .image(let image):
+        InlineDocumentImageView(image: image, bookID: engine.bookID, maxHeight: imageMaxHeight)
     }
 }
 
@@ -1513,29 +1569,35 @@ private struct AnnotationSheet: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var engine: ReaderEngine
-    let wordIndex: Int
+    let range: ClosedRange<Int>
     @State private var note = ""
-
-    private var sentenceRange: ClosedRange<Int> { engine.sentenceRange(containing: wordIndex) }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Selection") {
-                    Text(engine.excerpt(for: sentenceRange))
+                    Text(engine.excerpt(for: range))
                 }
                 Section {
-                    Button { save(.bookmark, range: wordIndex...wordIndex) } label: {
+                    Button { save(.bookmark, range: range.lowerBound...range.lowerBound) } label: {
                         Label("Bookmark this location", systemImage: "bookmark")
                     }
-                    Button { save(.highlight, range: sentenceRange) } label: {
-                        Label("Highlight sentence", systemImage: "highlighter")
+                    Button { save(.highlight, range: range) } label: {
+                        Label("Highlight selection", systemImage: "highlighter")
+                    }
+                    if range.lowerBound == range.upperBound {
+                        let sentence = engine.sentenceRange(containing: range.lowerBound)
+                        if sentence != range {
+                            Button { save(.highlight, range: sentence) } label: {
+                                Label("Highlight sentence", systemImage: "highlighter")
+                            }
+                        }
                     }
                 }
                 Section("Note") {
                     TextField("Add a thought…", text: $note, axis: .vertical)
                         .lineLimit(3...8)
-                    Button("Save Note") { save(.note, range: sentenceRange) }
+                    Button("Save Note") { save(.note, range: range) }
                         .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }

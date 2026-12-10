@@ -57,16 +57,38 @@ Assert-SourceMatch $readerView 'BookReaderPane[\s\S]*?GeometryReader[\s\S]*?pagi
     'Book page mode must paginate from its actual viewport.'
 $bookPagedReader = [regex]::Match(
     $readerView,
-    'private func pagedReader\([\s\S]*?private func pageIndex\('
+    'private func pagedReader\([\s\S]*?private func contentBlock\('
 ).Value
 Assert-SourceDoesNotMatch $bookPagedReader 'ScrollView\s*\{' `
     'Book page mode must render a complete fitted page without vertical scrolling.'
 Assert-SourceMatch $readerView 'let firstLineIndent: CGFloat' `
     'The word-wrap layout must support first-line paragraph indentation.'
-Assert-SourceMatch $readerEngine 'if mode == \.book[\s\S]{0,700}readingSecondsDelta: sessionSeconds' `
-    'Book-mode time and traversed words must be recorded when its segment ends.'
+Assert-SourceMatch $libraryStore 'if session\.mode == \.book[\s\S]{0,230}readingSeconds \+= session\.readingSeconds' `
+    'Book segments must save time independently of position and playback words.'
 Assert-SourceMatch $readerEngine 'func trackBookPosition\(at index: Int\)' `
-    'Book scrolling must update reading position so words-read and speed statistics remain meaningful.'
+    'Book scrolling and page turns must save reading position.'
+$bookPositionTracking = [regex]::Match(
+    $readerEngine,
+    'func trackBookPosition\([\s\S]*?func navigateBack\('
+).Value
+Assert-SourceDoesNotMatch $bookPositionTracking 'sessionWords|unsavedWords|wordsTraversedDelta' `
+    'Viewport position changes must never add playback words, in either direction.'
+Assert-SourceMatch $models 'var playbackWords: Int \{ mode\.isSpeedReading \? max\(0, wordsRead\) : 0 \}' `
+    'Historical Book navigation must contribute zero words to playback metrics.'
+Assert-SourceMatch $readerEngine 'if mode == \.book, target != currentIndex \{\s*bookReadingTracker\.update\(\.left, at: uptime\)\s*bookNavigationRevision \+= 1' `
+    'Explicit jumps must end the old exposure before moving the Book position.'
+Assert-SourceMatch $bookPagedReader 'let visibleWords = firstEligible\.\.<currentPage\.upperBound[\s\S]*?engine\.showBookWords\(Set\(words\), pace: pace\)' `
+    'Paged Book estimates must start at the landing word and stop at the current page boundary.'
+Assert-SourceMatch $readerView '\.onPreferenceChange\(BookVisibleWordsKey\.self\)[\s\S]{0,180}showScrollingBookWords\(visible\)' `
+    'Scrolling Book estimates must be driven by viewport visibility.'
+Assert-SourceMatch $models 'var bookReadingEstimate: BookReadingEstimate\? = nil' `
+    'Existing activity must decode without a Book word estimate.'
+Assert-SourceMatch $libraryStore 'metrics\.playback\.words \+= session\.playbackWords' `
+    'Chapter word totals must use playback words only.'
+Assert-SourceMatch $readerView 'LongPressGesture\(\)\.exclusively\(before: TapGesture\(\)\)' `
+    'Book words must support both starting and extending a selection.'
+Assert-SourceMatch $readerView 'kind: \.highlight,\s*range: selection\.range' `
+    'Highlighting must save the exact selected token range.'
 Assert-SourceMatch $readerEngine 'func setReaderActive\(_ active: Bool\)' `
     'Book reading time must exclude time while the app is inactive.'
 Assert-SourceDoesNotMatch $readerView 'proposal\.width \?\? \.infinity' `
@@ -99,8 +121,8 @@ Assert-SourceMatch $readerEngine 'chapterStartWordIndex: sessionChapterStartWord
     'Every newly saved session must include its chapter identity.'
 Assert-SourceMatch $libraryStore 'func chapterMetrics\(for bookID: UUID' `
     'Saved sessions must be aggregatable per book and chapter.'
-Assert-SourceMatch $readerView 'WPM' `
-    'Book mode must show words per minute.'
+Assert-SourceMatch $statsView 'Playback WPM' `
+    'Reading stats must label measured pace as playback WPM.'
 Assert-SourceMatch $readerView 'chapterTimeRemainingLabel\(atWPM:' `
     'The reader header must show anticipated chapter reading time.'
 Assert-SourceMatch $readerView 'private func readerChrome\(' `
@@ -125,7 +147,7 @@ Assert-SourceMatch $readerPageLayout 'static let footerClearance: CGFloat' `
     'Reader pagination must reserve a dedicated clearance for the persistent page footer.'
 Assert-SourceMatch $readerPageLayout 'bottomPadding:\s*bottomPadding \+ ReaderPageLayout\.footerClearance' `
     'The pagination viewport must exclude the same footer clearance used by rendering.'
-Assert-SourceMatch $readerView 'private var contentBottomPadding: CGFloat \{ CGFloat\(bottomPadding\) \+ ReaderPageLayout\.footerClearance \}' `
+Assert-SourceMatch $readerView 'private var contentBottomPadding: CGFloat \{ CGFloat\(style\.bottomPadding\) \+ ReaderPageLayout\.footerClearance \}' `
     'Reader content must stay above the persistent page footer even when user bottom padding is zero.'
 Assert-SourceMatch $readerView 'ReaderPageLayout\.lines\(' `
     'On-screen word placement must use the shared reader line-layout module.'

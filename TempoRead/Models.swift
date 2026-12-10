@@ -130,13 +130,6 @@ struct BookRecord: Identifiable, Codable, Hashable {
         sourcePageCount ?? max(1, Int(ceil(Double(totalWords) / 250.0)))
     }
 
-    var pagesRead: Double { Double(totalWordsTraversed) / 250.0 }
-
-    var averageWPM: Int {
-        guard readingSeconds > 1 else { return 0 }
-        return Int((Double(totalWordsTraversed) / readingSeconds * 60.0).rounded())
-    }
-
     var remainingWords: Int { max(0, totalWords - currentWordIndex) }
 
     var positionLabel: String {
@@ -293,27 +286,25 @@ struct ReadingSession: Identifiable, Codable, Equatable {
     var mode: ReadingMode
     var chapterStartWordIndex: Int? = nil
     var chapterTitle: String? = nil
+    var bookReadingEstimate: BookReadingEstimate? = nil
 
-    var averageWPM: Int {
-        guard readingSeconds > 1 else { return 0 }
-        return Int((Double(wordsRead) / readingSeconds * 60).rounded())
-    }
+    // Older Book sessions count viewport movement as wordsRead.
+    var playbackWords: Int { mode.isSpeedReading ? max(0, wordsRead) : 0 }
+    var playbackSeconds: Double { mode.isSpeedReading ? max(0, readingSeconds) : 0 }
+    var playback: PlaybackMetrics { PlaybackMetrics(words: playbackWords, seconds: playbackSeconds) }
+    var estimatedBookWords: Int { mode == .book ? bookReadingEstimate?.words ?? 0 : 0 }
 }
 
 struct ChapterReadingMetrics: Identifiable, Equatable {
     var bookID: UUID
     var chapterStartWordIndex: Int
     var chapterTitle: String
-    var wordsRead: Int
     var readingSeconds: Double
     var sessionCount: Int
     var lastReadAt: Date?
+    var playback = PlaybackMetrics()
 
     var id: String { "\(bookID.uuidString)-\(chapterStartWordIndex)" }
-    var averageWPM: Int {
-        guard readingSeconds > 1 else { return 0 }
-        return Int((Double(wordsRead) / readingSeconds * 60).rounded())
-    }
 }
 
 struct ReaderActivity: Codable {
@@ -322,15 +313,21 @@ struct ReaderActivity: Codable {
 }
 
 struct AggregateMetrics {
-    var totalWords: Int
-    var totalSeconds: Double
-    var pagesRead: Double
-    var booksStarted: Int
+    var totalSeconds = 0.0
+    var playback = PlaybackMetrics()
+    var estimatedBookWords = 0
+}
+
+struct PlaybackMetrics: Equatable {
+    var words = 0
+    var seconds = 0.0
 
     var averageWPM: Int {
-        guard totalSeconds > 1 else { return 0 }
-        return Int((Double(totalWords) / totalSeconds * 60.0).rounded())
+        guard seconds > 1 else { return 0 }
+        return Int((Double(words) / seconds * 60).rounded())
     }
+
+    var paceLabel: String { averageWPM > 0 ? "\(averageWPM) WPM" : "—" }
 }
 
 enum ReaderError: LocalizedError {

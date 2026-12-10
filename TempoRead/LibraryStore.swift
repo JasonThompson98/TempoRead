@@ -17,13 +17,26 @@ final class LibraryStore: ObservableObject {
         load()
     }
 
-    var aggregateMetrics: AggregateMetrics {
-        AggregateMetrics(
-            totalWords: books.reduce(0) { $0 + $1.totalWordsTraversed },
-            totalSeconds: books.reduce(0) { $0 + $1.readingSeconds },
-            pagesRead: books.reduce(0) { $0 + $1.pagesRead },
-            booksStarted: Set(activity.sessions.map(\.bookID)).count
-        )
+    var aggregateMetrics: AggregateMetrics { readingMetrics() }
+
+    func readingMetrics(for bookID: UUID? = nil) -> AggregateMetrics {
+        var totals = AggregateMetrics()
+        for session in activity.sessions where bookID == nil || session.bookID == bookID {
+            totals.playback.words += session.playbackWords
+            totals.playback.seconds += session.playbackSeconds
+            totals.estimatedBookWords += session.estimatedBookWords
+        }
+        for book in books where bookID == nil || book.id == bookID {
+            totals.totalSeconds += book.readingSeconds
+        }
+        return totals
+    }
+
+    func calibratedBookPace(fallback: Int) -> Int {
+        let samples = activity.sessions.reversed().lazy
+            .flatMap { ($0.bookReadingEstimate?.paceSamples ?? []).reversed() }
+            .prefix(15)
+        return BookReadingTracker.calibratedPace(samples: Array(samples), fallback: fallback)
     }
 
     func book(id: UUID) -> BookRecord? { books.first { $0.id == id } }
@@ -68,13 +81,13 @@ final class LibraryStore: ObservableObject {
                 bookID: bookID,
                 chapterStartWordIndex: chapterStart,
                 chapterTitle: session.chapterTitle ?? "Chapter",
-                wordsRead: 0,
                 readingSeconds: 0,
                 sessionCount: 0,
                 lastReadAt: nil
             )
-            metrics.wordsRead += max(0, session.wordsRead)
             metrics.readingSeconds += max(0, session.readingSeconds)
+            metrics.playback.words += session.playbackWords
+            metrics.playback.seconds += session.playbackSeconds
             metrics.sessionCount += 1
             metrics.lastReadAt = max(metrics.lastReadAt ?? session.endedAt, session.endedAt)
             if let title = session.chapterTitle, !title.isEmpty { metrics.chapterTitle = title }
@@ -124,7 +137,14 @@ final class LibraryStore: ObservableObject {
     }
 
     func addSession(_ session: ReadingSession) {
-        guard session.readingSeconds >= 1 || session.wordsRead > 0 else { return }
+        guard session.readingSeconds >= 1 || session.wordsRead > 0 || session.bookReadingEstimate != nil else { return }
+        if session.mode == .book, session.readingSeconds >= 1,
+           let index = books.firstIndex(where: { $0.id == session.bookID }) {
+            books[index].readingSeconds += session.readingSeconds
+            books[index].lastReadAt = session.endedAt
+            if books[index].status != .finished { books[index].status = .reading }
+            save()
+        }
         activity.sessions.append(session)
         saveActivity()
     }
