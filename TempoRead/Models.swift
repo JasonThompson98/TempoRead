@@ -13,15 +13,17 @@ enum ReadingMode: String, Codable, CaseIterable, Identifiable {
     case rsvp = "Single Word"
     case guided = "Guided"
     case phrase = "Phrase"
+    case listen = "Listen"
     var id: String { rawValue }
 
-    var isSpeedReading: Bool { self != .book }
+    var isSpeedReading: Bool { self != .book && self != .listen }
     var shortLabel: String {
         switch self {
         case .book: return "Book"
         case .rsvp: return "Word"
         case .guided: return "Guide"
         case .phrase: return "Phrase"
+        case .listen: return "Listen"
         }
     }
 }
@@ -314,6 +316,7 @@ struct ReaderActivity: Codable {
 
 struct AggregateMetrics {
     var totalSeconds = 0.0
+    var listening = PlaybackMetrics()
     var playback = PlaybackMetrics()
     var estimatedBookWords = 0
 }

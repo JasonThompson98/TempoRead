@@ -52,6 +52,8 @@ struct StatsView: View {
                     MetricCard(title: "Estimated Book words", value: m.estimatedBookWords.formatted(), systemImage: "book")
                     MetricCard(title: "Playback pages (est.)", value: (m.playback.words / 250).formatted(), systemImage: "book.pages")
                     MetricCard(title: "Reading time", value: m.totalSeconds.shortDuration, systemImage: "clock")
+                    MetricCard(title: "Listening time", value: m.listening.seconds.shortDuration, systemImage: "headphones")
+                    MetricCard(title: "Words heard", value: m.listening.words.formatted(), systemImage: "waveform")
                     let baselineSeconds = Double(m.playback.words) / 250 * 60
                     let timeSaved = max(0, baselineSeconds - m.playback.seconds)
                     MetricCard(title: "Playback time saved vs 250 WPM", value: timeSaved.shortDuration, systemImage: "hourglass.bottomhalf.filled")
@@ -91,6 +93,9 @@ struct StatsView: View {
                                     Text(session.readingSeconds.shortDuration).font(.subheadline.bold())
                                     if session.mode.isSpeedReading {
                                         Text(session.playback.paceLabel).font(.caption).foregroundStyle(.secondary)
+                                    } else if session.mode == .listen {
+                                        Label("\(session.wordsRead.formatted()) words", systemImage: "headphones")
+                                            .font(.caption).foregroundStyle(.secondary)
                                     } else if let estimate = session.bookReadingEstimate {
                                         Text("\(estimate.words.formatted()) est. Book words")
                                             .font(.caption)

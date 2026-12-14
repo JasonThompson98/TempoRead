@@ -6,7 +6,7 @@ import MediaPlayer
 
 struct ReaderView: View {
     private enum Sheet: Hashable, Identifiable {
-        case speed, details, navigation, appearance
+        case speed, listening, details, navigation, appearance
         case annotation(ClosedRange<Int>)
 
         var id: Self { self }
@@ -142,12 +142,15 @@ struct ReaderView: View {
                         characterSpacing: readerCharacterSpacing,
                         fastPrefix: readerFastPrefix
                     )
-                case .guided:
+                case .guided, .listen:
                     GuidedReaderPane(
                         engine: engine,
                         style: pageStyle,
+                        foreground: theme.foregroundColor,
                         dimAmount: guideDimAmount
                     )
+                    .padding(.top, engine.mode == .listen && engine.showControls ? 56 : 0)
+                    .padding(.bottom, engine.mode == .listen && engine.showControls ? 104 : 0)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -178,15 +181,23 @@ struct ReaderView: View {
             engine.setReaderActive(active)
         }
         .background {
-            HardwareVolumeWPMControl { delta in
-                guard scenePhase == .active else { return }
-                changeWPM(engine, by: delta)
+            if engine.mode != .listen {
+                HardwareVolumeWPMControl { delta in
+                    guard scenePhase == .active, engine.mode != .listen else { return }
+                    changeWPM(engine, by: delta)
+                }
+                .frame(width: 1, height: 1)
             }
-            .frame(width: 1, height: 1)
         }
+        .alert("Unable to play speech", isPresented: Binding(
+            get: { sheet == nil && engine.speechError != nil },
+            set: { if !$0 { engine.speechError = nil } }
+        )) { Button("OK") { engine.speechError = nil } }
+        message: { Text(engine.speechError ?? "") }
         .sheet(item: $sheet) { presented in
             switch presented {
             case .speed: speedSheet(engine: engine)
+            case .listening: ListenSettings(engine: engine)
             case .details: bookInfo(book: book, engine: engine)
             case .navigation: ReaderNavigationSheet(engine: engine)
             case .appearance: appearanceSheet(engine: engine)
@@ -312,7 +323,7 @@ struct ReaderView: View {
             .pickerStyle(.segmented)
             .onChange(of: holder.modeBinding) { _, mode in storedMode = mode.rawValue }
 
-            if engine.mode.isSpeedReading {
+            if engine.mode != .book {
                 HStack(spacing: 12) {
                     Button { engine.jump(by: -25) } label: {
                         Image(systemName: "gobackward").frame(width: 36, height: 36)
@@ -325,6 +336,7 @@ struct ReaderView: View {
                             .background(.tint, in: Circle())
                             .foregroundStyle(Color(uiColor: .systemBackground))
                     }
+                    .accessibilityLabel(engine.isPlaying ? "Pause" : "Play")
 
                     Button { engine.jump(by: 25) } label: {
                         Image(systemName: "goforward").frame(width: 36, height: 36)
@@ -332,13 +344,22 @@ struct ReaderView: View {
                     .accessibilityLabel("Forward 25 words")
 
                     Spacer()
-                    Button { sheet = .speed } label: {
-                        Text("\(engine.wpm) WPM")
-                            .font(.caption.monospacedDigit())
-                            .padding(.horizontal, 10)
-                            .frame(height: 34)
+                    if engine.mode == .listen {
+                        Button { sheet = .listening } label: {
+                            Label(engine.rateLabel, systemImage: engine.sleepDeadline == nil ? "waveform" : "moon.fill")
+                                .font(.subheadline.monospacedDigit())
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Voice, speed and sleep timer")
+                    } else {
+                        Button { sheet = .speed } label: {
+                            Text("\(engine.wpm) WPM")
+                                .font(.caption.monospacedDigit())
+                                .padding(.horizontal, 10)
+                                .frame(height: 34)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
 
                     Button { sheet = .appearance } label: {
                         Image(systemName: "textformat.size").frame(width: 34, height: 34)
@@ -687,6 +708,8 @@ struct ReaderView: View {
                 }
                 Section("Lifetime metrics") {
                     LabeledContent("Time spent", value: readingSeconds.shortDuration)
+                    LabeledContent("Listening time", value: (metrics.listening.seconds + engine.pendingListening.seconds).shortDuration)
+                    LabeledContent("Words heard", value: (metrics.listening.words + engine.pendingListening.words).formatted())
                     LabeledContent("Estimated Book words", value: metrics.estimatedBookWords.formatted())
                     LabeledContent("Playback words", value: playback.words.formatted())
                     LabeledContent("Playback pace", value: playback.paceLabel)
@@ -910,7 +933,7 @@ private final class HardwareVolumeObserverController: UIViewController {
                   let newValue = change.newValue,
                   abs(newValue - oldValue) > 0.001 else { return }
             DispatchQueue.main.async {
-                guard !self.isRecentring else { return }
+                guard self.observation != nil, !self.isRecentring else { return }
                 self.onChange(newValue > oldValue ? 10 : -10)
                 self.recentreVolume()
             }
@@ -919,6 +942,7 @@ private final class HardwareVolumeObserverController: UIViewController {
     }
 
     private func recentreVolume() {
+        guard observation != nil else { return }
         guard let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first else { return }
         isRecentring = true
         slider.setValue(0.5, animated: false)
@@ -1297,6 +1321,7 @@ private struct GuidedReaderPane: View {
     @StateObject private var paginationCache = ReaderPaginator()
     @ObservedObject var engine: ReaderEngine
     let style: ReaderPageStyle
+    let foreground: Color
     let dimAmount: Double
 
     private var contentBottomPadding: CGFloat { CGFloat(style.bottomPadding) + ReaderPageLayout.footerClearance }
@@ -1353,7 +1378,12 @@ private struct GuidedReaderPane: View {
             fastPrefix: style.fastPrefix,
             characterSpacing: style.characterSpacing
         )
-            .foregroundStyle(isFocused ? Color.black : Color.black.opacity(max(0.15, 1 - dimAmount)))
+            .foregroundStyle(isFocused ? foreground : foreground.opacity(max(0.15, 1 - dimAmount)))
+            .background {
+                if engine.mode == .listen && isFocused {
+                    RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.25))
+                }
+            }
             .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
     }
 }

@@ -25,6 +25,10 @@ final class LibraryStore: ObservableObject {
             totals.playback.words += session.playbackWords
             totals.playback.seconds += session.playbackSeconds
             totals.estimatedBookWords += session.estimatedBookWords
+            if session.mode == .listen {
+                totals.listening.words += session.wordsRead
+                totals.listening.seconds += session.readingSeconds
+            }
         }
         for book in books where bookID == nil || book.id == bookID {
             totals.totalSeconds += book.readingSeconds

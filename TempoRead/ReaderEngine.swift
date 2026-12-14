@@ -7,6 +7,11 @@ final class ReaderEngine: ObservableObject {
         willSet {
             guard newValue != mode else { return }
             if isPlaying { pause() }
+            if mode == .listen {
+                closeAudio()
+                narrationFinished = false
+                speechError = nil
+            }
             bookReadingTracker.update(.left, at: uptime)
             recordCurrentSegment()
         }
@@ -16,6 +21,13 @@ final class ReaderEngine: ObservableObject {
         }
     }
     @Published var isPlaying = false
+    @Published var speechError: String?
+    @Published private(set) var sleepDeadline: Date?
+    @Published private(set) var speechRate = UserDefaults.standard.object(forKey: "speechRate") as? Double ?? 1
+    @Published private(set) var voiceID = UserDefaults.standard.string(forKey: "speechVoice") ?? ""
+    private var narrator: SpeechPlayer?
+    private var sleepTask: Task<Void, Never>?
+    private var narrationFinished = false
     @Published var currentIndex: Int
     @Published var wpm: Int
     @Published var showControls = true
@@ -132,6 +144,10 @@ final class ReaderEngine: ObservableObject {
     var unrecordedReadingSeconds: Double {
         activeStart.map { max(0, Date().timeIntervalSince($0)) } ?? 0
     }
+    var pendingListening: PlaybackMetrics {
+        guard mode == .listen else { return PlaybackMetrics() }
+        return PlaybackMetrics(words: sessionWords + unsavedWords, seconds: sessionSeconds + unrecordedReadingSeconds)
+    }
     var currentChapter: DocumentChapter? {
         currentChapterIndex.map { chapters[$0] }
     }
@@ -147,7 +163,21 @@ final class ReaderEngine: ObservableObject {
     }
 
     func play() {
-        guard mode.isSpeedReading, !tokens.isEmpty, !isPlaying else { return }
+        guard !sessionFinished, !tokens.isEmpty, !isPlaying else { return }
+        if mode == .listen {
+            speechError = nil
+            if narrationFinished { setPosition(0) }
+            if let sleepDeadline, sleepDeadline <= Date() { setSleepTimer(minutes: nil) }
+            do {
+                try speechPlayer().start()
+                isPlaying = true
+                sessionStartedAt = Date()
+            } catch {
+                speechError = error.localizedDescription
+            }
+            return
+        }
+        guard mode.isSpeedReading else { return }
         if currentIndex >= tokens.count - 1 { currentIndex = 0 }
         isPlaying = true
         firstPlaybackAt = firstPlaybackAt ?? Date()
@@ -180,6 +210,15 @@ final class ReaderEngine: ObservableObject {
     }
 
     func pause() {
+        if mode == .listen {
+            guard isPlaying else { return }
+            isPlaying = false
+            narrator?.stop()
+            if activeStart != nil { flushProgress(keepActive: false) }
+            recordCurrentSegment()
+            resetCurrentSegment()
+            return
+        }
         guard mode.isSpeedReading, isPlaying || activeStart != nil else { return }
         isPlaying = false
         playbackTask?.cancel()
@@ -241,6 +280,7 @@ final class ReaderEngine: ObservableObject {
     }
 
     private func setPosition(_ target: Int) {
+        narrationFinished = false
         currentIndex = target
         splitSessionAtChapterBoundaryIfNeeded()
         store?.setPosition(bookID: bookID, currentWordIndex: currentIndex)
@@ -270,6 +310,10 @@ final class ReaderEngine: ObservableObject {
         guard readerIsActive != active, !sessionFinished else { return }
         readerIsActive = active
         bookReadingTracker.setActive(active, at: uptime)
+        if mode == .listen {
+            if !active { narrator?.stopPreview() }
+            return
+        }
         if !active {
             pause()
             recordCurrentSegment()
@@ -281,6 +325,7 @@ final class ReaderEngine: ObservableObject {
 
     func finishSession() {
         pause()
+        closeAudio()
         guard !sessionFinished else { return }
         sessionFinished = true
         recordCurrentSegment()
@@ -400,17 +445,93 @@ final class ReaderEngine: ObservableObject {
         let chapter = chapterIdentity(at: currentIndex)
         sessionChapterStartWordIndex = chapter.startWordIndex
         sessionChapterTitle = chapter.title
-        activeStart = readerIsActive && (mode == .book || isPlaying) ? date : nil
+        activeStart = (readerIsActive && mode == .book) || isPlaying ? date : nil
     }
 
     private func splitSessionAtChapterBoundaryIfNeeded() {
         let chapter = chapterIdentity(at: currentIndex)
         guard chapter.startWordIndex != sessionChapterStartWordIndex else { return }
-        if mode.isSpeedReading, activeStart != nil {
+        if mode != .book, activeStart != nil {
             flushProgress(keepActive: false)
         }
         recordCurrentSegment()
         resetCurrentSegment()
+    }
+
+    private func speechPlayer() -> SpeechPlayer {
+        if let narrator { return narrator }
+        let player = SpeechPlayer(engine: self)
+        narrator = player
+        return player
+    }
+
+    var narrationTitle: String { store?.book(id: bookID)?.title ?? "TempoRead" }
+
+    func passage(at start: Int) -> SpeechPassage? {
+        guard tokens.indices.contains(start) else { return nil }
+        let end = chapterIndex(containing: start).map { chapterRanges[$0].upperBound }
+            ?? chapters.first?.startWordIndex ?? tokens.count
+        return SpeechPassage(tokens: tokens, from: start, until: min(tokens.count, max(start + 1, end)))
+    }
+
+    // Credit completed words only. Pausing repeats the highlighted word on resume.
+    func speechAdvanced(to index: Int) {
+        guard mode == .listen, isPlaying, index >= currentIndex, index <= tokens.count else { return }
+        if activeStart == nil { activeStart = Date() }
+        unsavedWords += tokens[currentIndex..<index].filter { token in
+            token.text.contains { $0.isLetter || $0.isNumber }
+        }.count
+        if index == tokens.count {
+            currentIndex = index - 1
+            narrationFinished = true
+            pause()
+            closeAudio()
+            return
+        }
+        guard index != currentIndex else { return }
+        currentIndex = index
+        splitSessionAtChapterBoundaryIfNeeded()
+        if unsavedWords >= 20 { flushProgress(keepActive: true) }
+    }
+
+    func configureSpeech(voice: String, rate: Double) {
+        guard voice != voiceID || rate != speechRate else { return }
+        let resume = isPlaying
+        pause()
+        stopPreview()
+        voiceID = voice
+        speechRate = rate
+        UserDefaults.standard.set(voice, forKey: "speechVoice")
+        UserDefaults.standard.set(rate, forKey: "speechRate")
+        if resume { play() }
+    }
+
+    func previewVoice() {
+        speechError = nil
+        pause()
+        do { try speechPlayer().start(preview: true) }
+        catch { speechError = error.localizedDescription }
+    }
+
+    func stopPreview() { narrator?.stopPreview() }
+
+    func setSleepTimer(minutes: Int?) {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleepDeadline = nil
+        guard let minutes else { return }
+        sleepDeadline = Date().addingTimeInterval(Double(minutes * 60))
+        sleepTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(minutes * 60)) } catch { return }
+            self?.pause()
+            self?.closeAudio()
+        }
+    }
+
+    private func closeAudio() {
+        setSleepTimer(minutes: nil)
+        narrator?.close()
+        narrator = nil
     }
 
     private func delayNanoseconds(for displayedTokens: [ReadingToken]) -> UInt64 {
