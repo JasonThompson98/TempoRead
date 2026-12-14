@@ -1,0 +1,22 @@
+plugins {
+    id 'com.android.application' version '8.9.2'
+}
+
+android {
+    namespace 'com.local.temporead'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.local.temporead'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.1'
+    }
+    testOptions.unitTests.includeAndroidResources = true
+}
+dependencies {
+    implementation 'org.jsoup:jsoup:1.18.3'
+    implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+}

@@ -1,0 +1,24 @@
+# TempoRead for Android phones
+
+Download the signed APK from the [Android release](https://github.com/JasonThompson98/TempoRead/releases/tag/android-v0.1.1) on Android 8 or later. Open it and allow installation from the downloader if prompted. You can turn that permission off afterward.
+
+Try the sample or import an EPUB, DRM-free PalmDOC/MOBI, text-based PDF or UTF-8 TXT. Tap a book to resume. Hold its library card to delete it. The app keeps extracted text, settings and statistics in private local storage. Uninstalling clears those files. There is no sync with iOS.
+
+- **Book** advances manually by a block of text. Scroll within the block as needed.
+- **Word** highlights a focal letter. **Guide** highlights the current word in context. **Phrase** advances three words at a time.
+- Tap the passage to play or pause in timed modes. Tap WPM for a slider from 10 to 2000. Adjust in steps of 10.
+- Settings include paper, sepia, night and system themes, text size and punctuation pauses.
+
+Page positions and time remaining are estimates. The reader flattens formatting and omits illustrations. Scans require OCR. Encrypted books and advanced Kindle compression are unsupported. Imports are limited to 100 MiB per file, about 6 million text characters and 600,000 words, with additional decompression limits for EPUBs.
+
+## Development
+
+Open this directory in Android Studio or use JDK 17, Android SDK platform 35 and build tools 35.0.0 with ANDROID_HOME set. Run the following from this directory (use gradlew.bat on Windows).
+
+```sh
+./gradlew testDebugUnitTest lintDebug assembleRelease
+```
+
+The tests use Robolectric on API 26 and 35. The unsigned APK is in build/outputs/apk/release. Use Android SDK apksigner with the original private signing key to sign updates, increase versionCode, and verify the signed APK before publishing. Keep signing material out of Git. Use android-v* tags to keep Android releases separate from the iOS workflow.
+
+Text extraction uses [jsoup](https://jsoup.org/) and [PdfBox-Android](https://github.com/TomRoush/PdfBox-Android).
