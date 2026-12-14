@@ -1,11 +1,13 @@
 # TempoRead for Android phones
 
-Download the signed APK from the [Android release](https://github.com/JasonThompson98/TempoRead/releases/tag/android-v0.1.1) on Android 8 or later. Open it and allow installation from the downloader if prompted. You can turn that permission off afterward.
+Download the signed APK from the [Android release](https://github.com/JasonThompson98/TempoRead/releases/tag/android-v0.1.2) on Android 8 or later. Open it and allow installation from the downloader if prompted. You can turn that permission off afterward.
 
 Try the sample or import an EPUB, DRM-free PalmDOC/MOBI, text-based PDF or UTF-8 TXT. Tap a book to resume. Hold its library card to delete it. The app keeps extracted text, settings and statistics in private local storage. Uninstalling clears those files. There is no sync with iOS.
 
 - **Book** advances manually by a block of text. Scroll within the block as needed.
 - **Word** highlights a focal letter. **Guide** highlights the current word in context. **Phrase** advances three words at a time.
+- **Listen** uses the Android speech engine. Tap Play to narrate from the current word. Voice offers installed offline voices and a preview that leaves your position unchanged. Tap the rate to choose 0.6× through 2× or Sleep to pause after 5–60 minutes. If no suitable voice appears, install offline voice data in Android text-to-speech settings.
+- Lock the phone or switch apps to keep listening. Media controls support pause, resume and skipping ten words. Returning to the library ends the session. Highlighting follows speech timing when supplied by the engine. Other engines advance by short passages and may repeat the current passage on resume.
 - Tap the passage to play or pause in timed modes. Tap WPM for a slider from 10 to 2000. Adjust in steps of 10.
 - Settings include paper, sepia, night and system themes, text size and punctuation pauses.
 

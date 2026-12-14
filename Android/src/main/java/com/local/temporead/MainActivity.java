@@ -20,7 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 
 public class MainActivity extends Activity {
-    static final String[] MODES = {"Book","Word","Guide","Phrase"};
+    static final String[] MODES = {"Book","Word","Guide","Phrase","Listen"};
     static final String[] THEMES = {"System","Paper","Sepia","Night"};
     static final ExecutorService IO = Executors.newSingleThreadExecutor();
     final Handler clock = new Handler(Looper.getMainLooper());
@@ -36,6 +36,132 @@ public class MainActivity extends Activity {
     SeekBar progress;
     ScrollView viewport;
 
+    static final int LISTEN=4;
+    ListenService narration;
+    boolean bound;
+    TextView timerButton;
+    final ServiceConnection connection=new ServiceConnection() {
+        public void onServiceConnected(ComponentName name,IBinder binder) {
+            if (!(binder instanceof ListenService.LocalBinder)) return;
+            narration=((ListenService.LocalBinder)binder).service();
+            if (narration.book!=null && mode==LISTEN && id==null && !busy) {
+                id=narration.book;
+                words=narration.words;
+                copyProgress();
+                reader();
+            } else if (id!=null && mode==LISTEN) {
+                if (id.equals(narration.book)) copyProgress();
+                connectReader();
+                render();
+            }
+        }
+        public void onServiceDisconnected(ComponentName name) { narration=null; }
+    };
+
+    void copyProgress() {
+        pos=narration.position;
+        seen=narration.seen;
+        elapsed=narration.elapsed;
+    }
+
+    final Runnable updateSpeech=()->{
+        if (id==null || mode!=LISTEN || narration==null || !id.equals(narration.book)) return;
+        copyProgress();
+        if (active) {
+            render();
+            showError();
+        }
+    };
+
+    void showError() {
+        if (narration!=null && narration.error!=null) {
+            Toast.makeText(this,narration.error,Toast.LENGTH_LONG).show();
+            narration.error=null;
+        }
+    }
+
+    void connectReader() {
+        if (narration==null) return;
+        if (id.equals(narration.book) && narration.running) copyProgress();
+        narration.attach(id,words,pos,seen,elapsed);
+        narration.observer=updateSpeech;
+    }
+
+    void disconnectReader() {
+        if (narration==null || narration.observer!=updateSpeech) return;
+        narration.clear();
+        narration.observer=null;
+    }
+
+    void listenSettings() {
+        if (narration==null) return;
+        narration.pause();
+        String voice=prefs.getString("voice","");
+        new AlertDialog.Builder(this).setTitle("Listen").setItems(new String[]{
+            "Voice  ·  "+(voice.isEmpty()?"Automatic":voice),
+            "Preview from current word",
+            "Speech rate  ·  "+prefs.getFloat("speechRate",1f)+"×",
+            "Sleep timer  ·  "+timerLabel(),
+            "Reading appearance"
+        },(d,i)->{
+            if (i==0) chooseVoice();
+            if (i==1) narration.play(true);
+            if (i==2) chooseSpeechRate();
+            if (i==3) chooseTimer();
+            if (i==4) settings();
+        }).show();
+    }
+
+    void chooseVoice() {
+        if (!narration.ready) {
+            narration.init();
+            Toast.makeText(this,"Waiting for Android speech services. Check your text-to-speech settings.",Toast.LENGTH_LONG).show();
+            return;
+        }
+        List<android.speech.tts.Voice> voices=narration.voices();
+        String[] names=new String[voices.size()+1];
+        names[0]="Automatic";
+        int selected=0;
+        for (int i=0;i<voices.size();i++) {
+            android.speech.tts.Voice v=voices.get(i);
+            names[i+1]=v.getLocale().getDisplayName()+"  ·  "+v.getName();
+            if (v.getName().equals(prefs.getString("voice",""))) selected=i+1;
+        }
+        new AlertDialog.Builder(this).setTitle("Offline voices").setSingleChoiceItems(names,selected,(d,i)->{
+            prefs.edit().putString("voice",i==0?"":voices.get(i-1).getName()).apply();
+            d.dismiss();
+            listenSettings();
+        }).setNegativeButton("Close",null).show();
+    }
+
+    void chooseSpeechRate() {
+        if (narration==null) return;
+        boolean resume=narration.running && !narration.preview;
+        narration.pause();
+        String[] rates={"0.6","0.75","0.9","1","1.1","1.25","1.5","1.75","2"};
+        new AlertDialog.Builder(this).setTitle("Speech rate ×").setItems(rates,(d,i)->{
+            prefs.edit().putFloat("speechRate",Float.parseFloat(rates[i])).apply();
+            render();
+            if (resume) narration.play(false);
+        }).show();
+    }
+
+    String timerLabel() {
+        if (narration==null || narration.deadline==0) return "Off";
+        return Math.max(1,(narration.deadline-SystemClock.elapsedRealtime()+59999)/60000)+" min";
+    }
+
+    void chooseTimer() {
+        if (narration==null) return;
+        int[] times={0,5,10,15,30,45,60};
+        new AlertDialog.Builder(this).setTitle("Pause narration after").setItems(new String[]{
+            "Off","5 min","10 min","15 min","30 min","45 min","60 min"
+        },(d,i)->{
+            narration.timer(times[i]);
+            render();
+        }).show();
+    }
+
     public void onCreate(Bundle state) {
         super.onCreate(state);
         PDFBoxResourceLoader.init(getApplicationContext());
@@ -44,6 +170,7 @@ public class MainActivity extends Activity {
         size = prefs.getInt("size",22);
         wpm = prefs.getInt("wpm",300);
         library();
+        bound=bindService(new Intent(this,ListenService.class),connection,BIND_AUTO_CREATE);
         if (state != null && state.getString("book") != null) open(state.getString("book"));
     }
 
@@ -130,6 +257,7 @@ public class MainActivity extends Activity {
 
     void library() {
         stop();
+        disconnectReader();
         id = null;
         words = null;
         screen();
@@ -272,6 +400,13 @@ public class MainActivity extends Activity {
                 runOnUiThread(()->{
                     busy=false;
                     if (isDestroyed() || isFinishing()) return;
+                    if (narration!=null && key.equals(narration.book)) {
+                        id=key;
+                        words=narration.words;
+                        copyProgress();
+                        reader();
+                        return;
+                    }
                     words=tokens;
                     id=key;
                     pos=prefs.getInt(id+"pos",0);
@@ -315,17 +450,19 @@ public class MainActivity extends Activity {
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         stretch(title);
-        button(top,"Settings",this::settings);
+        button(top,"Settings",()->{if (mode==LISTEN) listenSettings(); else settings();});
         LinearLayout modes=row(root);
         rounded(modes,card);
-        for (int i=0;i<4;i++) {
+        for (int i=0;i<MODES.length;i++) {
             final int choice=i;
             TextView v=button(modes,MODES[i],()->{
                 stop();
+                if (mode==LISTEN && choice!=LISTEN) disconnectReader();
                 mode=choice;
                 prefs.edit().putInt("mode",mode).apply();
                 reader();
             });
+            v.setTextSize(14);
             if (i==mode) primary(v);
         }
         viewport=new ScrollView(this);
@@ -337,7 +474,7 @@ public class MainActivity extends Activity {
         passage.setPadding(dp(6),dp(8),dp(6),dp(8));
         passage.setLineSpacing(0,1.2f);
         passage.setTypeface(mode==0 ? Typeface.SERIF : Typeface.DEFAULT);
-        passage.setGravity(mode==0 || mode==2 ? Gravity.START : Gravity.CENTER);
+        passage.setGravity(mode==0 || (mode==2 || mode==LISTEN) ? Gravity.START : Gravity.CENTER);
         if (mode==1) {
             passage.setMaxLines(1);
             passage.setAutoSizeTextTypeUniformWithConfiguration(9,(int)(size*1.65),1,2);
@@ -351,7 +488,7 @@ public class MainActivity extends Activity {
         progress.setContentDescription("Book position");
         progress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             public void onStartTrackingTouch(SeekBar v){stop();}
-            public void onStopTrackingTouch(SeekBar v){persist();}
+            public void onStopTrackingTouch(SeekBar v){persist();if (mode==LISTEN) connectReader();}
             public void onProgressChanged(SeekBar v,int value,boolean user){
                 if (user) {pos=value; render();}
             }
@@ -362,7 +499,13 @@ public class MainActivity extends Activity {
         play=button(controls,"Play",this::toggle);
         primary(play);
         button(controls,mode==0?"Next":"+10",()->jump(mode==0?pageSize:10));
-        if (mode!=0) {
+        if (mode==LISTEN) {
+            LinearLayout options=row(root);
+            button(options,"Voice",this::listenSettings);
+            speed=button(options,"Rate",this::chooseSpeechRate);
+            timerButton=button(options,"Sleep",this::chooseTimer);
+            connectReader();
+        } else if (mode!=0) {
             LinearLayout rates=row(root);
             button(rates,"−",()->rate(wpm-10));
             speed=button(rates,wpm+" WPM",this::chooseRate);
@@ -404,32 +547,38 @@ public class MainActivity extends Activity {
         status.setText((pos*100L/words.length)+"%   ·   "+pos+" / "+words.length+
             "   ·   "+duration((words.length-pos)*60000L/wpm)+" left");
         play.setText(pos==words.length?"Restart":mode==0?"Read on":playing?"Pause":"Play");
+        if (mode==LISTEN) {
+            play.setText(pos==words.length?"Restart":narration!=null && narration.running?"Pause":"Play");
+            speed.setText(prefs.getFloat("speechRate",1f)+"×");
+            timerButton.setText("Sleep · "+timerLabel());
+            status.setText(pos*100L/words.length+"%   ·   "+pos+" / "+words.length+" words");
+        }
         viewport.scrollTo(0,0);
         if (pos==words.length) {passage.setText("Finished");return;}
-        int from=mode==2?Math.max(0,pos-12):pos;
-        int end=mode==2?Math.min(words.length,pos+24):pos+step();
+        int from=(mode==2 || mode==LISTEN)?Math.max(0,pos-12):pos;
+        int end=(mode==2 || mode==LISTEN)?Math.min(words.length,pos+24):pos+step();
         SpannableStringBuilder s=new SpannableStringBuilder();
         for (int i=from;i<end;i++) {
             if (i>from) s.append(" ");
             int begin=s.length();
             String word=words[i];
             s.append(word);
-            if (i==pos && (mode==1 || mode==2)) {
+            if (i==pos && (mode==1 || (mode==2 || mode==LISTEN))) {
                 int count=word.codePointCount(0,word.length());
-                int focus=mode==2?0:Math.min(4,(count+1)/4);
+                int focus=(mode==2 || mode==LISTEN)?0:Math.min(4,(count+1)/4);
                 int a=begin+word.offsetByCodePoints(0,focus);
-                int b=mode==2?s.length():begin+word.offsetByCodePoints(0,focus+1);
-                s.setSpan(new ForegroundColorSpan(mode==2?bg:accent),a,b,33);
+                int b=(mode==2 || mode==LISTEN)?s.length():begin+word.offsetByCodePoints(0,focus+1);
+                s.setSpan(new ForegroundColorSpan((mode==2 || mode==LISTEN)?bg:accent),a,b,33);
                 s.setSpan(new StyleSpan(Typeface.BOLD),a,b,33);
-                if (mode==2) s.setSpan(new BackgroundColorSpan(accent),a,b,33);
+                if ((mode==2 || mode==LISTEN)) s.setSpan(new BackgroundColorSpan(accent),a,b,33);
             }
         }
         passage.setText(s);
-        if (mode==2) {
+        if ((mode==2 || mode==LISTEN)) {
             final int index=TextUtils.join(" ",Arrays.copyOfRange(words,from,pos)).length();
             passage.post(()->{
                 Layout layout=passage.getLayout();
-                if (mode==2 && layout!=null) {
+                if ((mode==2 || mode==LISTEN) && layout!=null) {
                     int line=layout.getLineForOffset(Math.min(index+1,passage.length()));
                     viewport.scrollTo(0,Math.max(0,layout.getLineTop(line)-viewport.getHeight()/3));
                 }
@@ -443,12 +592,19 @@ public class MainActivity extends Activity {
         if (mode==0 && next>pos) seen+=next-pos;
         pos=next;
         persist();
+        if (mode==LISTEN) connectReader();
         render();
     }
 
     void toggle() {
         if (playing) {stop();return;}
         if (pos==words.length) {jump(-pos);return;}
+        if (mode==LISTEN) {
+            if (narration==null) return;
+            if (narration.running) narration.pause();
+            else { connectReader(); narration.play(false); }
+            return;
+        }
         if (mode==0) {jump(pageSize);return;}
         playing=true;
         start=SystemClock.elapsedRealtime();
@@ -489,6 +645,7 @@ public class MainActivity extends Activity {
     }
 
     void stop() {
+        if (mode==LISTEN && narration!=null && narration.observer==updateSpeech) narration.pause();
         clock.removeCallbacksAndMessages(null);
         persist();
         playing=false;
@@ -508,8 +665,20 @@ public class MainActivity extends Activity {
         active=true;
         start=SystemClock.elapsedRealtime();
         if (id==null && !busy) library();
+        else if (mode==LISTEN) updateSpeech.run();
     }
 
-    protected void onPause() {stop();active=false;super.onPause();}
+    protected void onPause() {
+        if (mode!=LISTEN) stop();
+        else if (narration!=null && narration.preview) narration.pause();
+        active=false;
+        super.onPause();
+    }
+
+    protected void onDestroy() {
+        if (narration!=null && narration.observer==updateSpeech) narration.observer=null;
+        if (bound) unbindService(connection);
+        super.onDestroy();
+    }
     public void onBackPressed() {if (id!=null) library(); else super.onBackPressed();}
 }
