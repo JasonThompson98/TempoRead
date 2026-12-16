@@ -1,12 +1,14 @@
 import Foundation
 import UIKit
+import CryptoKit
+import ImageIO
 
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var books: [BookRecord] = []
     @Published private(set) var activity = ReaderActivity()
     @Published private(set) var coverImages: [UUID: UIImage] = [:]
-    @Published private(set) var inlineImageCache: [String: UIImage] = [:]
+    private let inlineImageCache = NSCache<NSString, UIImage>()
     @Published var isImporting = false
     @Published var importStatus: String?
     @Published var importError: String?
@@ -14,6 +16,7 @@ final class LibraryStore: ObservableObject {
     private let fileManager = FileManager.default
 
     init() {
+        inlineImageCache.totalCostLimit = 32 * 1024 * 1024
         load()
     }
 
@@ -65,11 +68,78 @@ final class LibraryStore: ObservableObject {
     }
 
     func inlineImage(_ image: DocumentImage, bookID: UUID) -> UIImage? {
-        inlineImageCache[inlineImageKey(bookID: bookID, fileName: image.assetFileName)]
+        let key = inlineImageKey(bookID: bookID, fileName: image.assetFileName) as NSString
+        if let cached = inlineImageCache.object(forKey: key) { return cached }
+        let url = inlineAssetsDirectory
+            .appendingPathComponent(bookID.uuidString, isDirectory: true)
+            .appendingPathComponent(image.assetFileName)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let raster = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1_600
+              ] as CFDictionary) else { return nil }
+        let thumbnail = UIImage(cgImage: raster)
+        inlineImageCache.setObject(thumbnail, forKey: key, cost: raster.bytesPerRow * raster.height)
+        return thumbnail
     }
 
     func annotations(for bookID: UUID) -> [ReadingAnnotation] {
         activity.annotations.filter { $0.bookID == bookID }.sorted { $0.startWordIndex < $1.startWordIndex }
+    }
+
+    func annotationSummary(for bookID: UUID) -> String {
+        let entries = annotations(for: bookID).filter { $0.kind != .bookmark }.map { annotation in
+            var lines = [annotation.kind.rawValue.capitalized, annotation.excerpt]
+            if let note = annotation.note, !note.isEmpty { lines.append(note) }
+            return lines.joined(separator: "\n")
+        }
+        return ([book(id: bookID)?.title ?? "TempoRead"] + entries).joined(separator: "\n\n")
+    }
+
+    func annotationBackup(for bookID: UUID) throws -> Data {
+        let backup = AnnotationBackup(fingerprint: try annotationFingerprint(for: bookID),
+                                      entries: annotations(for: bookID))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(backup)
+    }
+
+    func restoreAnnotations(from url: URL, bookID: UUID) throws {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let maxBytes = 8 * 1024 * 1024
+        let data = try file.read(upToCount: maxBytes + 1) ?? Data()
+        guard data.count <= maxBytes, let book = book(id: bookID) else { throw CocoaError(.fileReadCorruptFile) }
+        let backup = try JSONDecoder().decode(AnnotationBackup.self, from: data)
+        guard backup.version == 1, backup.fingerprint == (try annotationFingerprint(for: bookID)),
+              backup.entries.allSatisfy({
+                  $0.startWordIndex >= 0 && $0.endWordIndex >= $0.startWordIndex && $0.endWordIndex < book.totalWords
+              }) else {
+            throw NSError(domain: "TempoRead", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Choose a TempoRead annotation backup for this edition of the book."])
+        }
+        var ids = Set(annotations(for: bookID).map(\.id))
+        var updated = activity
+        for var entry in backup.entries where ids.insert(entry.id).inserted {
+            entry.bookID = bookID
+            updated.annotations.append(entry)
+        }
+        try persistActivity(updated)
+        activity = updated
+    }
+
+    private struct AnnotationBackup: Codable {
+        var version = 1
+        let fingerprint: String
+        let entries: [ReadingAnnotation]
+    }
+
+    private func annotationFingerprint(for bookID: UUID) throws -> String {
+        guard let book = book(id: bookID) else { throw CocoaError(.fileNoSuchFile) }
+        return SHA256.hash(data: Data(try text(for: book).utf8)).description
     }
 
     func sessions(for bookID: UUID? = nil) -> [ReadingSession] {
@@ -269,9 +339,6 @@ final class LibraryStore: ObservableObject {
                     anchorWordIndex: parsedImage.anchorWordIndex
                 )
                 documentImages.append(documentImage)
-                if let image = UIImage(data: parsedImage.data) {
-                    inlineImageCache[inlineImageKey(bookID: id, fileName: fileName)] = image
-                }
             }
             let document = BookDocument.build(
                 text: normalized,
@@ -312,7 +379,6 @@ final class LibraryStore: ObservableObject {
             try? fileManager.removeItem(at: documentURL)
             try? fileManager.removeItem(at: coverURL)
             try? fileManager.removeItem(at: inlineAssetDirectory)
-            inlineImageCache = inlineImageCache.filter { !$0.key.hasPrefix("\(id.uuidString)/") }
             throw error
         }
     }
@@ -346,7 +412,7 @@ final class LibraryStore: ObservableObject {
         try? fileManager.removeItem(at: coversDirectory.appendingPathComponent("\(book.id.uuidString).cover"))
         try? fileManager.removeItem(at: inlineAssetsDirectory.appendingPathComponent(book.id.uuidString, isDirectory: true))
         coverImages.removeValue(forKey: book.id)
-        inlineImageCache = inlineImageCache.filter { !$0.key.hasPrefix("\(book.id.uuidString)/") }
+        inlineImageCache.removeAllObjects()
         activity.annotations.removeAll { $0.bookID == book.id }
         activity.sessions.removeAll { $0.bookID == book.id }
         let sourceBase = sourcesDirectory.appendingPathComponent(book.id.uuidString)
@@ -395,18 +461,6 @@ final class LibraryStore: ObservableObject {
             if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
                 coverImages[book.id] = image
             }
-            let documentURL = documentsDirectory.appendingPathComponent("\(book.id.uuidString).json")
-            if let documentData = try? Data(contentsOf: documentURL),
-               let document = try? JSONDecoder().decode(BookDocument.self, from: documentData) {
-                for documentImage in document.inlineImages {
-                    let assetURL = inlineAssetsDirectory
-                        .appendingPathComponent(book.id.uuidString, isDirectory: true)
-                        .appendingPathComponent(documentImage.assetFileName)
-                    if let data = try? Data(contentsOf: assetURL), let image = UIImage(data: data) {
-                        inlineImageCache[inlineImageKey(bookID: book.id, fileName: documentImage.assetFileName)] = image
-                    }
-                }
-            }
         }
     }
 
@@ -430,13 +484,17 @@ final class LibraryStore: ObservableObject {
 
     private func saveActivity() {
         do {
-            try ensureDirectories()
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(activity).write(to: activityURL, options: .atomic)
+            try persistActivity(activity)
         } catch {
             print("TempoRead activity save failed: \(error)")
         }
+    }
+
+    private func persistActivity(_ activity: ReaderActivity) throws {
+        try ensureDirectories()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(activity).write(to: activityURL, options: .atomic)
     }
 
     private func inlineImageKey(bookID: UUID, fileName: String) -> String {

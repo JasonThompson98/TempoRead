@@ -156,8 +156,8 @@ final class SpeechPlayer: NSObject {
         register(center.playCommand) { $0.play() }
         register(center.pauseCommand) { $0.pause() }
         register(center.togglePlayPauseCommand) { $0.togglePlayback() }
-        register(center.previousTrackCommand) { $0.jump(by: -25) }
-        register(center.nextTrackCommand) { $0.jump(by: 25) }
+        register(center.previousTrackCommand) { $0.skipSentence(forward: false) }
+        register(center.nextTrackCommand) { $0.skipSentence(forward: true) }
     }
 
     private func register(_ command: MPRemoteCommand, action: @escaping @MainActor (ReaderEngine) -> Void) {

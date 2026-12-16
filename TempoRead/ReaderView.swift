@@ -3,6 +3,7 @@ import Combine
 import UIKit
 import AVFoundation
 import MediaPlayer
+import UniformTypeIdentifiers
 
 struct ReaderView: View {
     private enum Sheet: Hashable, Identifiable {
@@ -214,6 +215,10 @@ struct ReaderView: View {
             HStack {
                 Button("Cancel") { textSelection = nil }
                 Spacer()
+                Button("Listen Here") {
+                    textSelection = nil
+                    engine.listen(from: selection.range.lowerBound)
+                }
                 Button("Annotate") {
                     sheet = .annotation(selection.range)
                     textSelection = nil
@@ -325,10 +330,13 @@ struct ReaderView: View {
 
             if engine.mode != .book {
                 HStack(spacing: 12) {
-                    Button { engine.jump(by: -25) } label: {
+                    Button {
+                        if engine.mode == .listen { engine.skipSentence(forward: false) }
+                        else { engine.jump(by: -25) }
+                    } label: {
                         Image(systemName: "gobackward").frame(width: 36, height: 36)
                     }
-                    .accessibilityLabel("Back 25 words")
+                    .accessibilityLabel(engine.mode == .listen ? "Replay sentence" : "Back 25 words")
 
                     Button { engine.togglePlayback() } label: {
                         Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
@@ -338,10 +346,13 @@ struct ReaderView: View {
                     }
                     .accessibilityLabel(engine.isPlaying ? "Pause" : "Play")
 
-                    Button { engine.jump(by: 25) } label: {
+                    Button {
+                        if engine.mode == .listen { engine.skipSentence(forward: true) }
+                        else { engine.jump(by: 25) }
+                    } label: {
                         Image(systemName: "goforward").frame(width: 36, height: 36)
                     }
-                    .accessibilityLabel("Forward 25 words")
+                    .accessibilityLabel(engine.mode == .listen ? "Next sentence" : "Forward 25 words")
 
                     Spacer()
                     if engine.mode == .listen {
@@ -1384,6 +1395,12 @@ private struct GuidedReaderPane: View {
                     RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.25))
                 }
             }
+            .simultaneousGesture(LongPressGesture().onEnded { _ in
+                if engine.mode == .listen { engine.listen(from: index) }
+            }, including: engine.mode == .listen ? .all : .none)
+            .accessibilityAction(named: Text("Listen from here")) {
+                engine.listen(from: index)
+            }
             .layoutValue(key: AttachesToPreviousLayoutKey.self, value: token.attachesToPrevious)
     }
 }
@@ -1511,6 +1528,10 @@ private struct ReaderNavigationSheet: View {
     @ObservedObject var engine: ReaderEngine
     @State private var tab: NavigationTab = .contents
     @State private var query = ""
+    @State private var annotationExport: AnnotationBackupFile?
+    @State private var exportingAnnotations = false
+    @State private var restoringAnnotations = false
+    @State private var annotationError: String?
 
     private var searchResults: [Int] {
         let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1558,6 +1579,25 @@ private struct ReaderNavigationSheet: View {
                             }
                         }
                     case .annotations:
+                        Section {
+                            let annotations = store.annotations(for: engine.bookID)
+                            if annotations.contains(where: { $0.kind != .bookmark }) {
+                                ShareLink(item: store.annotationSummary(for: engine.bookID)) {
+                                    Label("Share All Highlights and Notes", systemImage: "square.and.arrow.up")
+                                }
+                            }
+                            if !annotations.isEmpty {
+                                Button {
+                                    do {
+                                        annotationExport = AnnotationBackupFile(data: try store.annotationBackup(for: engine.bookID))
+                                        exportingAnnotations = true
+                                    } catch { annotationError = error.localizedDescription }
+                                } label: { Label("Save Annotation Backup", systemImage: "arrow.down.document") }
+                            }
+                            Button {
+                                restoringAnnotations = true
+                            } label: { Label("Restore Annotation Backup", systemImage: "arrow.up.document") }
+                        }
                         ForEach(store.annotations(for: engine.bookID)) { annotation in
                             Button {
                                 engine.navigate(to: annotation.startWordIndex)
@@ -1584,7 +1624,38 @@ private struct ReaderNavigationSheet: View {
             .navigationTitle("Book Navigation")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+            .fileExporter(isPresented: $exportingAnnotations, document: annotationExport,
+                          contentType: .json, defaultFilename: "TempoRead-annotations") { result in
+                if case .failure(let error) = result { annotationError = error.localizedDescription }
+            }
+            .fileImporter(isPresented: $restoringAnnotations, allowedContentTypes: [.json]) { result in
+                do { try store.restoreAnnotations(from: result.get(), bookID: engine.bookID) }
+                catch { annotationError = error.localizedDescription }
+            }
+            .alert("Annotation backup", isPresented: Binding(
+                get: { annotationError != nil }, set: { if !$0 { annotationError = nil } }
+            )) {
+                Button("OK") { annotationError = nil }
+            } message: {
+                Text(annotationError ?? "")
+            }
         }
+    }
+}
+
+private struct AnnotationBackupFile: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    let data: Data
+
+    init(data: Data) { self.data = data }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        self.data = data
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }
 

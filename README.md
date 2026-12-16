@@ -10,6 +10,9 @@ TempoRead is a local-first speed-reading app for iPhone/iPad with two reading mo
 - Import **EPUB**, **DRM-free MOBI**, and **text-based PDF** files from the iOS Files picker.
 - Reading speed from **10–2000 WPM**, always in **10 WPM increments**.
 - Persistent book progress and local extracted text.
+- Listen with on-device narration, sentence replay, and playback from selected text.
+- EPUB illustrations and covers, plus first-page covers for text-based PDFs.
+- Local bookmarks, highlights, and notes with batch sharing and annotation backup and restore through Files.
 - Per-book metrics: average WPM, words read, pages read, percent complete, reading time, and estimated time remaining.
 - Aggregate metrics across the library.
 - Sentence/comma pacing pauses for more natural RSVP timing.
@@ -20,7 +23,7 @@ TempoRead is a local-first speed-reading app for iPhone/iPad with two reading mo
 
 - DRM-protected Kindle/MOBI files are intentionally unsupported.
 - Image-only/scanned PDFs need OCR before importing; TempoRead uses PDFKit's extractable text layer.
-- EPUB layout, images, footnote popovers, and CSS are flattened to reading text because the app is optimized for speed-reading rather than replica pagination.
+- EPUB layout and CSS are simplified for paced reading. Raster illustrations embedded in EPUBs are shown in the reader.
 - "Pages" for EPUB/MOBI are estimated at 250 words/page. PDF page counts use the source PDF's actual page count.
 
 ## Build the IPA with GitHub Actions

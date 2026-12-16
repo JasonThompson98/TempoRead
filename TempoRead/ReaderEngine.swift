@@ -230,6 +230,34 @@ final class ReaderEngine: ObservableObject {
         move(to: min(max(0, currentIndex + delta), max(tokens.count - 1, 0)))
     }
 
+    func listen(from index: Int) {
+        guard tokens.indices.contains(index) else { return }
+        if mode != .listen { mode = .listen }
+        navigate(to: index)
+        play()
+    }
+
+    func skipSentence(forward: Bool) {
+        guard mode == .listen, tokens.indices.contains(currentIndex) else { return }
+        let sentence = spokenSentence(at: currentIndex)
+        let target = forward ? sentence.upperBound + 1 :
+            (currentIndex > sentence.lowerBound ? sentence.lowerBound :
+                spokenSentence(at: max(0, sentence.lowerBound - 1)).lowerBound)
+        if tokens.indices.contains(target), target != currentIndex { move(to: target) }
+    }
+
+    private func spokenSentence(at index: Int) -> ClosedRange<Int> {
+        let chapter = chapterIndex(containing: index).map { chapterRanges[$0] }
+            ?? 0..<(chapters.first?.startWordIndex ?? tokens.count)
+        var start = index
+        while start > chapter.lowerBound, !tokens[start].startsParagraph,
+              !Self.endsSentence(tokens[start - 1].text) { start -= 1 }
+        var end = index
+        while end + 1 < chapter.upperBound, !tokens[end + 1].startsParagraph,
+              !Self.endsSentence(tokens[end].text) { end += 1 }
+        return start...end
+    }
+
     func navigate(to index: Int, recordHistory: Bool = true) {
         let target = min(max(0, index), max(tokens.count - 1, 0))
         if recordHistory, target != currentIndex {
@@ -557,7 +585,8 @@ final class ReaderEngine: ObservableObject {
     }
 
     private static func endsSentence(_ word: String) -> Bool {
-        word.hasSuffix(".") || word.hasSuffix("!") || word.hasSuffix("?")
+        let edge = word.reversed().first { !"'\"’”»)]}」』".contains($0) }
+        return edge.map { ".!?…。！？".contains($0) } ?? false
     }
 
     private static func makeParagraphRanges(tokens: [ReadingToken]) -> [Range<Int>] {

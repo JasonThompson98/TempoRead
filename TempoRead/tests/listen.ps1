@@ -121,6 +121,22 @@ func checkListening() {
     precondition(engine.currentIndex == 0 && engine.wpm == 300)
     engine.finishSession()
     precondition(store.sessions.count == 3)
+    let sentences = ["First", "line.\"", "Second", "line！", "End"]
+    let sentenceTokens = sentences.enumerated().map {
+        ReadingToken(text: $0.element, isEmphasized: false, startsParagraph: $0.offset == 4)
+    }
+    let sentenceEngine = ReaderEngine(book: book, document: BookDocument(tokens: sentenceTokens, chapters: []),
+                                      store: store, wpm: 300)
+    sentenceEngine.listen(from: 3)
+    precondition(sentenceEngine.mode == .listen && sentenceEngine.isPlaying && sentenceEngine.currentIndex == 3)
+    sentenceEngine.skipSentence(forward: false)
+    precondition(sentenceEngine.currentIndex == 2)
+    sentenceEngine.skipSentence(forward: false)
+    precondition(sentenceEngine.currentIndex == 0)
+    sentenceEngine.skipSentence(forward: true)
+    sentenceEngine.skipSentence(forward: true)
+    sentenceEngine.skipSentence(forward: true)
+    precondition(sentenceEngine.currentIndex == 4)
     print("Listen checks passed.")
 }
 checkListening()
