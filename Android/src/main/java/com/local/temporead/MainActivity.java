@@ -8,6 +8,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
+import android.provider.DocumentsContract;
+import android.graphics.drawable.BitmapDrawable;
 import android.text.*;
 import android.text.style.*;
 import android.view.*;
@@ -37,6 +39,14 @@ public class MainActivity extends Activity {
     ScrollView viewport;
 
     static final int LISTEN=4;
+    private static final int OPEN_BOOK=1, SAVE_ANNOTATIONS=2, OPEN_ANNOTATIONS=3;
+    private final ReaderImages images = new ReaderImages(this);
+    private NavigableMap<Integer, List<ReaderImages.Asset>> illustrations = new TreeMap<>();
+    private List<ReaderAnnotations.Entry> annotations = new ArrayList<>();
+    private int firstVisibleWord;
+    private int[] wordOffsets = new int[0];
+    private int touchWord;
+    private String backupBook;
     ListenService narration;
     boolean bound;
     TextView timerButton;
@@ -166,6 +176,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         PDFBoxResourceLoader.init(getApplicationContext());
         prefs = getSharedPreferences("library", MODE_PRIVATE);
+        if (state != null) backupBook = state.getString("backupBook");
         mode = prefs.getInt("mode",1);
         size = prefs.getInt("size",22);
         wpm = prefs.getInt("wpm",300);
@@ -299,7 +310,18 @@ public class MainActivity extends Activity {
             int pages = prefs.getInt(key+"pages",0);
             int read = prefs.getInt(key+"seen",0);
             long ms = prefs.getLong(key+"ms",0);
-            label(item,prefs.getString(key,""),22,ink).setTypeface(Typeface.SERIF,Typeface.BOLD);
+            LinearLayout heading = row(item);
+            Bitmap cover = images.bitmap(key + "-cover", 192);
+            if (cover != null) {
+                ImageView thumbnail = new ImageView(this);
+                thumbnail.setImageBitmap(cover);
+                thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                thumbnail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                heading.addView(thumbnail, dp(60), dp(88));
+            }
+            TextView bookTitle = label(heading,prefs.getString(key,""),22,ink);
+            bookTitle.setTypeface(Typeface.SERIF,Typeface.BOLD);
+            stretch(bookTitle);
             String by = prefs.getString(key+"author","");
             if (!by.isEmpty()) label(item,by,15,muted);
             label(item,(at==count ? "Finished" : at*100L/count+"%   ·   "+duration((count-at)*60000L/wpm)+" left")
@@ -318,6 +340,7 @@ public class MainActivity extends Activity {
                         for (String k:prefs.getAll().keySet()) if (k.startsWith(key)) edit.remove(k);
                         edit.apply();
                         deleteFile(key);
+                        images.delete(key);
                         library();
                     }).show();
                 return true;
@@ -325,15 +348,26 @@ public class MainActivity extends Activity {
         }
         label(root,busy ? "Processing book…" : books.isEmpty() ? "EPUB   ·   MOBI   ·   PDF   ·   TXT" :
             "Tap to read. Hold a book to delete it.",13,muted).setGravity(Gravity.CENTER);
-        primary(button(row(root),"+   Import book",()->{
-            if (!busy) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1);
+        primary(button(row(root),"Find book in Files",()->{
+            if (busy) return;
+            Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*")
+                .putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                    DocumentsContract.buildDocumentUri("com.android.providers.downloads.documents", "downloads"));
+            startActivityForResult(picker, OPEN_BOOK);
         }));
     }
 
     protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
-        if (request!=1 || result!=RESULT_OK || data==null || data.getData()==null) return;
+        if (request == SAVE_ANNOTATIONS || request == OPEN_ANNOTATIONS) {
+            String book = backupBook;
+            backupBook = null;
+            if (book != null && result == RESULT_OK && data != null && data.getData() != null)
+                transferAnnotations(book, data.getData(), request == SAVE_ANNOTATIONS);
+            return;
+        }
+        if (request!=OPEN_BOOK || result!=RESULT_OK || data==null || data.getData()==null) return;
         Uri uri = data.getData();
         busy=true;
         library();
@@ -379,6 +413,7 @@ public class MainActivity extends Activity {
             for (int i=0;i<b.text.length();i++) if (b.text.charAt(i)==' ') count++;
             Books.check(count<=600000);
             Files.write(getFileStreamPath(key).toPath(),b.text.getBytes("UTF-8"));
+            images.save(key, b);
             Set<String> all=new HashSet<>(prefs.getStringSet("books",Collections.emptySet()));
             all.add(key);
             prefs.edit().putStringSet("books",all).putString(key,b.title).putString(key+"author",b.author)
@@ -388,7 +423,11 @@ public class MainActivity extends Activity {
                 busy=false;
                 if (!isDestroyed()) open(key);
             });
-        } catch (IOException e) { failure(e); }
+        } catch (IOException e) {
+            deleteFile(key);
+            images.delete(key);
+            failure(e);
+        }
     }
 
     void open(String key) {
@@ -443,6 +482,8 @@ public class MainActivity extends Activity {
 
     void reader() {
         start=SystemClock.elapsedRealtime();
+        illustrations = images.load(id);
+        annotations = ReaderAnnotations.load(prefs, id, words.length);
         screen();
         LinearLayout top=row(root);
         button(top,"‹ Library",this::library);
@@ -450,6 +491,7 @@ public class MainActivity extends Activity {
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         stretch(title);
+        button(top,"Notes",this::showAnnotations);
         button(top,"Settings",()->{if (mode==LISTEN) listenSettings(); else settings();});
         LinearLayout modes=row(root);
         rounded(modes,card);
@@ -480,7 +522,20 @@ public class MainActivity extends Activity {
             passage.setAutoSizeTextTypeUniformWithConfiguration(9,(int)(size*1.65),1,2);
         }
         viewport.addView(passage);
-        passage.setOnClickListener(v->toggle());
+        if (mode == 0) {
+            passage.setTextIsSelectable(true);
+            passage.setCustomSelectionActionModeCallback(selectionActions());
+        } else {
+            passage.setOnClickListener(v -> toggle());
+        }
+        if (mode == LISTEN) {
+            passage.setOnTouchListener((view, event) -> {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
+                    touchWord = wordAt(passage.getOffsetForPosition(event.getX(), event.getY()));
+                return false;
+            });
+            passage.setOnLongClickListener(view -> { listenFrom(touchWord); return true; });
+        }
         status=label(root,"",14,muted);
         status.setGravity(Gravity.CENTER);
         progress=new SeekBar(this);
@@ -495,10 +550,12 @@ public class MainActivity extends Activity {
         });
         root.addView(progress,-1,dp(40));
         LinearLayout controls=row(root);
-        button(controls,mode==0?"Previous":"−10",()->jump(mode==0?-pageSize:-10));
+        button(controls,mode==LISTEN ? "Replay sentence" : mode==0 ? "Previous" : "−10",
+            () -> stepReader(false));
         play=button(controls,"Play",this::toggle);
         primary(play);
-        button(controls,mode==0?"Next":"+10",()->jump(mode==0?pageSize:10));
+        button(controls,mode==LISTEN ? "Next sentence" : mode==0 ? "Next" : "+10",
+            () -> stepReader(true));
         if (mode==LISTEN) {
             LinearLayout options=row(root);
             button(options,"Voice",this::listenSettings);
@@ -554,13 +611,22 @@ public class MainActivity extends Activity {
             status.setText(pos*100L/words.length+"%   ·   "+pos+" / "+words.length+" words");
         }
         viewport.scrollTo(0,0);
-        if (pos==words.length) {passage.setText("Finished");return;}
+        if (pos==words.length) {
+            wordOffsets = new int[0];
+            passage.setText("Finished");
+            return;
+        }
         int from=(mode==2 || mode==LISTEN)?Math.max(0,pos-12):pos;
         int end=(mode==2 || mode==LISTEN)?Math.min(words.length,pos+24):pos+step();
         SpannableStringBuilder s=new SpannableStringBuilder();
+        firstVisibleWord = from;
+        wordOffsets = new int[end - from];
+        boolean showImages = mode == 0 || mode == 2 || mode == LISTEN;
         for (int i=from;i<end;i++) {
             if (i>from) s.append(" ");
+            if (showImages) appendImages(s, i);
             int begin=s.length();
+            wordOffsets[i - from] = begin;
             String word=words[i];
             s.append(word);
             if (i==pos && (mode==1 || (mode==2 || mode==LISTEN))) {
@@ -573,18 +639,251 @@ public class MainActivity extends Activity {
                 if ((mode==2 || mode==LISTEN)) s.setSpan(new BackgroundColorSpan(accent),a,b,33);
             }
         }
+        if (showImages && end == words.length) appendImages(s, end);
+        for (ReaderAnnotations.Entry entry : annotations) {
+            if (entry.kind.equals("Bookmark") || entry.last < from || entry.first >= end) continue;
+            int start = wordOffsets[Math.max(from, entry.first) - from];
+            int tail = Math.min(end - 1, entry.last);
+            int finish = wordOffsets[tail - from] + words[tail].length();
+            if (pos < entry.first || pos > entry.last || mode == 0)
+                s.setSpan(new BackgroundColorSpan((bg == 0xff101923) ? 0xff614e2f : 0xffffdf87), start, finish, 33);
+            else {
+                int focus = wordOffsets[pos - from];
+                if (focus > start) s.setSpan(new BackgroundColorSpan((bg == 0xff101923) ? 0xff614e2f : 0xffffdf87), start, focus, 33);
+                int after = focus + words[pos].length();
+                if (after < finish) s.setSpan(new BackgroundColorSpan((bg == 0xff101923) ? 0xff614e2f : 0xffffdf87), after, finish, 33);
+            }
+        }
         passage.setText(s);
         if ((mode==2 || mode==LISTEN)) {
-            final int index=TextUtils.join(" ",Arrays.copyOfRange(words,from,pos)).length();
+            final int index = wordOffsets[pos - from];
             passage.post(()->{
                 Layout layout=passage.getLayout();
                 if ((mode==2 || mode==LISTEN) && layout!=null) {
-                    int line=layout.getLineForOffset(Math.min(index+1,passage.length()));
+                    int line=layout.getLineForOffset(Math.min(index,passage.length()));
                     viewport.scrollTo(0,Math.max(0,layout.getLineTop(line)-viewport.getHeight()/3));
                 }
             });
         }
     }
+
+    private void appendImages(SpannableStringBuilder text, int word) {
+        List<ReaderImages.Asset> items = illustrations.get(word);
+        if (items == null) return;
+        for (ReaderImages.Asset item : items) {
+            Bitmap image = images.bitmap(item.file, 800);
+            if (image == null) {
+                if (!item.alt.isEmpty()) text.append("\n").append(item.alt).append("\n");
+                continue;
+            }
+            int maxWidth = getResources().getDisplayMetrics().widthPixels - dp(52);
+            float scale = Math.min(1f, Math.min(maxWidth / (float) image.getWidth(), dp(240) / (float) image.getHeight()));
+            BitmapDrawable drawable = new BitmapDrawable(getResources(), image);
+            drawable.setBounds(0, 0, Math.max(1, Math.round(image.getWidth() * scale)),
+                Math.max(1, Math.round(image.getHeight() * scale)));
+            text.append("\n");
+            int start = text.length();
+            text.append("\uFFFC");
+            ImageSpan span = new ImageSpan(drawable);
+            if (Build.VERSION.SDK_INT >= 30)
+                span.setContentDescription(item.alt.isEmpty() ? "Book illustration" : item.alt);
+            text.setSpan(span, start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            text.append("\n");
+        }
+    }
+
+    private int wordAt(int offset) {
+        if (wordOffsets.length == 0) return Math.max(0, Math.min(pos, words.length - 1));
+        int found = Arrays.binarySearch(wordOffsets, offset);
+        return firstVisibleWord + (found >= 0 ? found : Math.max(0, -found - 2));
+    }
+
+    private void listenFrom(int word) {
+        if (narration == null || word < 0 || word >= words.length) return;
+        if (mode != LISTEN) {
+            stop();
+            pos = word;
+            persist();
+            mode = LISTEN;
+            prefs.edit().putInt("mode", LISTEN).apply();
+            reader();
+        } else {
+            connectReader();
+        }
+        narration.seekTo(word, true);
+    }
+
+    private void stepReader(boolean forward) {
+        if (mode == LISTEN) {
+            if (narration != null) {
+                connectReader();
+                narration.skipSentence(forward);
+            }
+        } else {
+            jump((forward ? 1 : -1) * (mode == 0 ? pageSize : 10));
+        }
+    }
+
+    private ActionMode.Callback selectionActions() {
+        return new ActionMode.Callback() {
+            public boolean onCreateActionMode(ActionMode action, Menu menu) {
+                menu.add(0, 100, 0, "Listen here");
+                menu.add(0, 101, 1, "Highlight");
+                menu.add(0, 102, 2, "Add note");
+                return true;
+            }
+            public boolean onPrepareActionMode(ActionMode action, Menu menu) { return false; }
+            public boolean onActionItemClicked(ActionMode action, MenuItem item) {
+                int selectionStart = passage.getSelectionStart(), selectionEnd = passage.getSelectionEnd();
+                if (item.getItemId() < 100 || item.getItemId() > 102 || selectionStart < 0 || selectionEnd < 0)
+                    return false;
+                int first = wordAt(Math.min(selectionStart, selectionEnd));
+                int last = wordAt(Math.max(selectionStart, selectionEnd) - 1);
+                action.finish();
+                switch (item.getItemId()) {
+                    case 100: listenFrom(first); break;
+                    case 101: addAnnotation("Highlight", first, last, ""); break;
+                    case 102: writeNote(first, last); break;
+                }
+                return true;
+            }
+            public void onDestroyActionMode(ActionMode action) {}
+        };
+    }
+
+    private void addAnnotation(String kind, int first, int last, String note) {
+        int excerptEnd = Math.min(last + 1, first + 80);
+        String excerpt = String.join(" ", Arrays.copyOfRange(words, first, excerptEnd));
+        if (excerptEnd <= last) excerpt += "…";
+        List<ReaderAnnotations.Entry> updated = new ArrayList<>(annotations);
+        updated.add(new ReaderAnnotations.Entry(UUID.randomUUID().toString(), kind, first, last, excerpt, note));
+        saveAnnotations(updated);
+    }
+
+    private void saveAnnotations(List<ReaderAnnotations.Entry> updated) {
+        try {
+            ReaderAnnotations.save(prefs, id, updated);
+            annotations = updated;
+            render();
+        } catch (org.json.JSONException error) {
+            annotationMessage(error.getMessage());
+        }
+    }
+
+    private void writeNote(int first, int last) {
+        EditText input = new EditText(this);
+        input.setHint("Your note");
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(8000)});
+        new AlertDialog.Builder(this).setTitle("Add note").setView(input)
+            .setNegativeButton("Cancel", null).setPositiveButton("Save", (dialog, which) -> {
+                String note = input.getText().toString().trim();
+                if (!note.isEmpty()) addAnnotation("Note", first, last, note);
+            }).show();
+    }
+
+    private void showAnnotations() {
+        stop();
+        int at = Math.min(pos, words.length - 1);
+        List<ReaderAnnotations.Entry> items = new ArrayList<>(annotations);
+        items.sort(Comparator.comparingInt(entry -> entry.first));
+        String[] actions = {"Bookmark this location", "Add note here", "Share all highlights and notes",
+            "Save annotation backup", "Restore annotation backup"};
+        String[] labels = Arrays.copyOf(actions, actions.length + items.size());
+        for (int i = 0; i < items.size(); i++) labels[actions.length + i] = items.get(i).summary();
+        new AlertDialog.Builder(this).setTitle("Bookmarks, highlights and notes").setItems(labels, (dialog, index) -> {
+            switch (index) {
+                case 0: addAnnotation("Bookmark", at, at, ""); break;
+                case 1: writeNote(at, at); break;
+                case 2: shareAnnotations(); break;
+                case 3: annotationPicker(true); break;
+                case 4: annotationPicker(false); break;
+                default: openAnnotation(items.get(index - actions.length)); break;
+            }
+        }).setNegativeButton("Close", null).show();
+    }
+
+    private void openAnnotation(ReaderAnnotations.Entry entry) {
+        new AlertDialog.Builder(this).setTitle(entry.kind)
+            .setMessage(entry.excerpt + (entry.note.isEmpty() ? "" : "\n\n" + entry.note))
+            .setPositiveButton("Go to text", (dialog, index) -> {
+                pos = entry.first;
+                persist();
+                if (mode == LISTEN) connectReader();
+                render();
+            })
+            .setNegativeButton("Close", null)
+            .setNeutralButton("Delete", (dialog, index) -> {
+                List<ReaderAnnotations.Entry> updated = new ArrayList<>(annotations);
+                updated.remove(entry);
+                saveAnnotations(updated);
+            }).show();
+    }
+
+    private void shareAnnotations() {
+        List<String> text = new ArrayList<>();
+        annotations.stream().filter(entry -> !entry.kind.equals("Bookmark"))
+            .sorted(Comparator.comparingInt(entry -> entry.first))
+            .forEach(entry -> text.add(entry.summary()));
+        if (text.isEmpty()) { annotationMessage("There are no highlights or notes to share."); return; }
+        String title = prefs.getString(id, "TempoRead");
+        Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, title)
+            .putExtra(Intent.EXTRA_TEXT, title + "\n\n" + String.join("\n\n", text));
+        startActivity(Intent.createChooser(share, "Share highlights and notes"));
+    }
+
+    private void annotationPicker(boolean save) {
+        backupBook = id;
+        Intent picker = new Intent(save ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType(save ? "application/json" : "*/*");
+        if (save) picker.putExtra(Intent.EXTRA_TITLE, "TempoRead-annotations.json");
+        startActivityForResult(picker, save ? SAVE_ANNOTATIONS : OPEN_ANNOTATIONS);
+    }
+
+    private void transferAnnotations(String book, Uri uri, boolean save) {
+        IO.execute(() -> {
+            try {
+                byte[] bookText = Files.readAllBytes(getFileStreamPath(book).toPath());
+                int count = prefs.getInt(book + "count", 0);
+                List<ReaderAnnotations.Entry> entries = ReaderAnnotations.load(prefs, book, count);
+                if (save) {
+                    byte[] json = ReaderAnnotations.backup(bookText, entries).toString(2)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    try (OutputStream output = getContentResolver().openOutputStream(uri, "wt")) {
+                        if (output == null) throw new IOException("Could not open the destination.");
+                        output.write(json);
+                    }
+                    runOnUiThread(() -> annotationMessage("Annotation backup saved."));
+                } else {
+                    String backup;
+                    try (InputStream input = getContentResolver().openInputStream(uri)) {
+                        if (input == null) throw new IOException("Could not read the backup.");
+                        backup = new String(Books.bytes(input, 8 * 1024 * 1024), java.nio.charset.StandardCharsets.UTF_8);
+                    }
+                    runOnUiThread(() -> {
+                        if (isDestroyed()) return;
+                        try {
+                            if (!prefs.getStringSet("books", Collections.emptySet()).contains(book))
+                                throw new org.json.JSONException("This book is no longer in the library.");
+                            List<ReaderAnnotations.Entry> updated = ReaderAnnotations.restore(backup, bookText, count,
+                                ReaderAnnotations.load(prefs, book, count));
+                            ReaderAnnotations.save(prefs, book, updated);
+                            if (book.equals(id)) { annotations = updated; render(); }
+                            annotationMessage("Annotation backup restored.");
+                        } catch (org.json.JSONException error) { annotationMessage(error.getMessage()); }
+                    });
+                }
+            } catch (IOException | org.json.JSONException error) {
+                runOnUiThread(() -> annotationMessage(error.getMessage()));
+            }
+        });
+    }
+
+    private void annotationMessage(String message) {
+        if (!isDestroyed() && !isFinishing()) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
 
     void jump(int n) {
         stop();
@@ -657,6 +956,7 @@ public class MainActivity extends Activity {
 
     protected void onSaveInstanceState(Bundle state) {
         state.putString("book",id);
+        state.putString("backupBook", backupBook);
         super.onSaveInstanceState(state);
     }
 

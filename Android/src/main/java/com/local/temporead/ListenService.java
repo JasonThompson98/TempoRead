@@ -81,8 +81,8 @@ public class ListenService extends Service {
             public void onPlay() { if (!running && book!=null) play(false); }
             public void onPause() { pause(); }
             public void onStop() { pause(); hide(); }
-            public void onSkipToNext() { seek(10); }
-            public void onSkipToPrevious() { seek(-10); }
+            public void onSkipToNext() { skipSentence(true); }
+            public void onSkipToPrevious() { skipSentence(false); }
         },main);
     }
 
@@ -188,8 +188,8 @@ public class ListenService extends Service {
     public int onStartCommand(Intent intent,int flags,int startId) {
         if (intent!=null && book!=null) {
             switch (intent.getIntExtra("key",0)) {
-                case android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS: seek(-10); break;
-                case android.view.KeyEvent.KEYCODE_MEDIA_NEXT: seek(10); break;
+                case android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS: skipSentence(false); break;
+                case android.view.KeyEvent.KEYCODE_MEDIA_NEXT: skipSentence(true); break;
                 case android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
                     if (running) pause(); else play(false);
                     break;
@@ -239,13 +239,23 @@ public class ListenService extends Service {
     }
 
     void seek(int delta) {
-        if (book==null) return;
+        if (book != null) seekTo(position + delta, false);
+    }
+
+    void skipSentence(boolean forward) {
+        if (book == null) return;
+        int target = Sentences.target(words, position, forward);
+        if (target != position) seekTo(target, false);
+    }
+
+    void seekTo(int target, boolean startPlayback) {
+        if (book == null) return;
         boolean resume=running && !preview;
         pause();
-        position=Math.max(0,Math.min(words.length,position+delta));
+        position=Math.max(0,Math.min(words.length,target));
         save();
         changed();
-        if (resume && position<words.length) play(false);
+        if ((resume || startPlayback) && position<words.length) play(false);
     }
 
     void save() {
@@ -306,10 +316,10 @@ public class ListenService extends Service {
             .setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(prefs.getString(book,"TempoRead"))
             .setContentText(preview?"Voice preview":running?"Listening":"Paused").setContentIntent(open)
             .setOnlyAlertOnce(true).setOngoing(running)
-            .addAction(action(android.R.drawable.ic_media_previous,"Back 10 words",android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS))
+            .addAction(action(android.R.drawable.ic_media_previous,"Replay sentence",android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS))
             .addAction(action(running?android.R.drawable.ic_media_pause:android.R.drawable.ic_media_play,
                 running?"Pause":"Play",android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
-            .addAction(action(android.R.drawable.ic_media_next,"Forward 10 words",android.view.KeyEvent.KEYCODE_MEDIA_NEXT))
+            .addAction(action(android.R.drawable.ic_media_next,"Next sentence",android.view.KeyEvent.KEYCODE_MEDIA_NEXT))
             .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
                 .setShowActionsInCompactView(0,1,2)).build();
     }

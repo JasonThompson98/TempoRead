@@ -36,6 +36,22 @@ public class ListenTest {
         assertEquals(3,new ListenService.Passage(words,p.end,false).index(0));
     }
 
+    @Test public void sentenceTransportAndDirectSeek() {
+        service.running = false;
+        service.position = 4;
+        service.skipSentence(false);
+        assertEquals(3, service.position);
+        service.skipSentence(false);
+        assertEquals(0, service.position);
+        service.skipSentence(true);
+        assertEquals(3, service.position);
+        service.skipSentence(true);
+        assertEquals(3, service.position);
+        service.seekTo(1, false);
+        assertEquals(1, service.prefs.getInt("testpos", 0));
+        assertTrue(Sentences.ends("word！"));
+    }
+
     @Test public void pausePersistsAndRejectsStaleCallbacks() {
         service.range("first",9);
         service.range("first",0);

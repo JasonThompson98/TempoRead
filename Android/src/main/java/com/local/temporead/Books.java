@@ -1,20 +1,38 @@
 package com.local.temporead;
 
+import android.graphics.Bitmap;
+import com.tom_roush.pdfbox.rendering.PDFRenderer;
 import com.tom_roush.pdfbox.pdmodel.PDDocument;
 import com.tom_roush.pdfbox.text.PDFTextStripper;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
+import org.jsoup.nodes.TextNode;
 import org.jsoup.parser.Parser;
 import java.io.*;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.zip.*;
+import java.util.regex.*;
 
 final class Books {
     String title, author = "", text;
     int pages;
+    byte[] cover;
+    final List<Illustration> illustrations = new ArrayList<>();
+
+    static final class Illustration {
+        final int word;
+        final byte[] data;
+        final String alt;
+
+        Illustration(int word, byte[] data, String alt) {
+            this.word = word;
+            this.data = data;
+            this.alt = alt;
+        }
+    }
     private static final int LIMIT = 6 * 1024 * 1024;
 
     static Books read(File file, String name) throws IOException {
@@ -36,6 +54,7 @@ final class Books {
                         check(body.length() <= LIMIT);
                     }
                     book.text = body.toString();
+                    book.cover = pdfCover(doc);
                 }
                 break;
             case "epub": book.epub(file); break;
@@ -56,7 +75,7 @@ final class Books {
         if (!ok) throw new IOException("Invalid, unsupported or oversized book.");
     }
 
-    private static byte[] bytes(InputStream in, int max) throws IOException {
+    static byte[] bytes(InputStream in, int max) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[16384];
         int n;
@@ -65,6 +84,46 @@ final class Books {
             out.write(buf, 0, n);
         }
         return out.toByteArray();
+    }
+
+    private static byte[] pdfCover(PDDocument pdf) {
+        if (pdf.getNumberOfPages() == 0) return null;
+        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            com.tom_roush.pdfbox.pdmodel.common.PDRectangle page = pdf.getPage(0).getCropBox();
+            float scale = 320f / Math.max(1f, Math.max(page.getWidth(), page.getHeight()));
+            Bitmap preview = new PDFRenderer(pdf).renderImage(0, scale);
+            try {
+                return preview.compress(Bitmap.CompressFormat.PNG, 100, output) ? output.toByteArray() : null;
+            } finally {
+                preview.recycle();
+            }
+        } catch (IOException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private int imageBudget = 24 * 1024 * 1024;
+    private final Map<String, byte[]> epubImages = new HashMap<>();
+
+    private byte[] image(ZipFile zip, URI base, String href) {
+        if (href == null || href.isEmpty()) return null;
+        try {
+            URI uri = base.resolve(href.replace(" ", "%20"));
+            String path = uri.getPath();
+            if (uri.isAbsolute() || uri.getRawAuthority() != null || path == null || !path.startsWith("/")) return null;
+            if (epubImages.containsKey(path)) return epubImages.get(path);
+            epubImages.put(path, null);
+            ZipEntry item = zip.getEntry(path.substring(1));
+            if (item == null || imageBudget == 0) return null;
+            try (InputStream input = zip.getInputStream(item)) {
+                byte[] data = bytes(input, Math.min(imageBudget, 6 * 1024 * 1024));
+                imageBudget -= data.length;
+                epubImages.put(path, data);
+                return data;
+            }
+        } catch (IOException | IllegalArgumentException ignored) {
+            return null;
+        }
     }
 
     private int budget = 32 * 1024 * 1024;
@@ -90,15 +149,49 @@ final class Books {
             author = doc.select("dc|creator").text();
             URI base = new URI(null, null, "/" + opf, null);
             Map<String,String> manifest = new HashMap<>();
-            for (Element item : doc.select("manifest > item"))
-                manifest.put(item.id(), item.attr("href"));
+            String legacyCover = doc.select("metadata > meta[name=cover]").attr("content");
+            String explicitCover = null, namedCover = null;
+            for (Element item : doc.select("manifest > item")) {
+                String href = item.attr("href");
+                manifest.put(item.id(), href);
+                if (Arrays.asList(item.attr("properties").split("\\s+")).contains("cover-image") ||
+                    (!legacyCover.isEmpty() && item.id().equals(legacyCover))) explicitCover = href;
+                if (item.attr("media-type").startsWith("image/") &&
+                    href.toLowerCase(Locale.ROOT).contains("cover")) namedCover = href;
+            }
+            cover = image(zip, base, explicitCover);
+            if (cover == null) cover = image(zip, base, namedCover);
+            String marker = "TempoReadImage" + UUID.randomUUID().toString().replace("-", "");
             StringBuilder body = new StringBuilder();
+            int words = 0;
             for (Element ref : doc.select("spine > itemref")) {
                 String href = manifest.get(ref.attr("idref"));
                 if (href == null) continue;
-                String path = base.resolve(href.replace(" ", "%20")).getPath();
-                check(path != null && path.startsWith("/"));
-                body.append(entry(zip, path.substring(1), false).body().text()).append(' ');
+                URI chapter = base.resolve(href.replace(" ", "%20"));
+                String path = chapter.getPath();
+                check(!chapter.isAbsolute() && chapter.getRawAuthority() == null && path != null && path.startsWith("/"));
+                Element content = entry(zip, path.substring(1), false).body();
+                List<Illustration> embedded = new ArrayList<>();
+                for (Element element : content.select("img, image")) {
+                    if (illustrations.size() + embedded.size() >= 256) break;
+                    String source = element.hasAttr("src") ? element.attr("src") : element.attr("href");
+                    if (source.isEmpty()) source = element.attr("xlink:href");
+                    byte[] data = image(zip, chapter, source);
+                    if (data == null) continue;
+                    element.before(new TextNode(" " + marker + embedded.size() + " "));
+                    embedded.add(new Illustration(0, data, element.attr("alt")));
+                }
+                Matcher tokens = Pattern.compile("[^\\s\\p{Z}]+").matcher(content.text());
+                while (tokens.find()) {
+                    String token = tokens.group();
+                    if (token.startsWith(marker)) {
+                        Illustration item = embedded.get(Integer.parseInt(token.substring(marker.length())));
+                        illustrations.add(new Illustration(words, item.data, item.alt));
+                    } else {
+                        body.append(token).append(' ');
+                        words++;
+                    }
+                }
                 check(body.length() <= LIMIT);
             }
             text = body.toString();

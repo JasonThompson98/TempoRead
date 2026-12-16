@@ -78,14 +78,39 @@ public class ReaderTest {
         try (ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(file))) {
             entry(zip,"META-INF/container.xml","<container><rootfile full-path='O/content.opf'/></container>");
             entry(zip,"O/content.opf","<package><metadata><dc:title>Story</dc:title></metadata>"+
-                "<manifest><item id='a' href='a.xhtml'/><item id='b' href='b%20c.xhtml'/></manifest>"+
+                "<manifest><item id='a' href='a.xhtml'/><item id='b' href='b%20c.xhtml'/>"+
+                "<item id='art' href='art.png' media-type='image/png' properties='cover-image'/></manifest>"+
                 "<spine><itemref idref='b'/><itemref idref='a'/></spine></package>");
             entry(zip,"O/a.xhtml","<p>last</p>");
-            entry(zip,"O/b c.xhtml","<p>first &amp; middle</p>");
+            entry(zip,"O/b c.xhtml","<p>first &amp; <img src='art.png' alt='Map'/> middle</p>");
+            entry(zip,"O/art.png","image fixture");
         }
         Books b=Books.read(file,"x.epub");
         assertEquals("Story",b.title);
         assertEquals("first & middle last",b.text);
+        assertNotNull(b.cover);
+        assertEquals(1, b.illustrations.size());
+        assertEquals(2, b.illustrations.get(0).word);
+        assertEquals("Map", b.illustrations.get(0).alt);
+    }
+
+    @Test public void annotationBackupMergesOnlyTheSameBook() throws Exception {
+        String book = "test-book";
+        ReaderAnnotations.Entry note = new ReaderAnnotations.Entry(
+            "anchor", "Note", 0, 1, "First sentence", "My note");
+        byte[] text = "First sentence.".getBytes("UTF-8");
+        ReaderAnnotations.save(app.prefs, book, java.util.Collections.singletonList(note));
+        java.util.List<ReaderAnnotations.Entry> local = ReaderAnnotations.load(app.prefs, book, 2);
+        String backup = ReaderAnnotations.backup(text, local).toString();
+        assertEquals("My note", local.get(0).note);
+        assertEquals(1, ReaderAnnotations.restore(backup, text, 2, local).size());
+        assertEquals(1, ReaderAnnotations.restore(backup, text, 2, java.util.Collections.emptyList()).size());
+        try {
+            ReaderAnnotations.restore(backup, "Other edition.".getBytes("UTF-8"), 2, local);
+            fail("Restored to a different edition");
+        } catch (org.json.JSONException expected) {
+            assertTrue(expected.getMessage().contains("edition"));
+        }
     }
 
     @Test public void mobi() throws Exception {
